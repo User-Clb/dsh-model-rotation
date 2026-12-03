@@ -39,7 +39,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 
 export const name = 'dsh-model-rotation';
-export const inject = ['llm', 'agents', 'sessionProjections'];
+export const inject = ['llm', 'agents', 'sessionProjections', 'settings'];
 
 const RPC_PATH = '/api/plugin-rpc/model-rotation';
 const RPC_METHOD = 'plugin-rpc/model-rotation';
@@ -565,6 +565,114 @@ async function rotateToNext(ctx, agent, currentIndex) {
   return undefined;
 }
 
+/**
+ * WorkBuddy account-pool cooperation.
+ *
+ * dsh-connect-workbuddy keeps a per-region ACCOUNT pool that fails a request
+ * over to another account *inside its own adapter* — but only for kinds its
+ * `isFailoverWorthy` accepts. Everything else (client, model_busy,
+ * channel_reject, model_queue, gateway_auth) escapes the pool and reaches
+ * this plugin as a plain model failure, so rotating the MODEL here would skip
+ * the pool entirely: "pool enabled, yet one account failing jumps straight to
+ * the next model".
+ *
+ * Before rotating a workbuddy route we therefore ask the pool whether it still
+ * has an untried, usable member. If it does, the right recovery is an ACCOUNT
+ * switch (the adapter's prepareAccount re-ranks before every request, so a
+ * retry lands on a different account), not a model switch.
+ *
+ * The pool's preferences live in the workbuddy settings namespace:
+ *   workbuddy.regions.<cn|global>.pool = { enabled, memberAccountIds, ... }
+ * A missing settings service or an unreadable namespace degrades to "no pool",
+ * i.e. rotation proceeds exactly as before.
+ */
+const WORKBUDDY_PROVIDER_PATTERN = /^workbuddy/i;
+
+/**
+ * Steps whose account-pool retry has already been spent ("turn:step").
+ *
+ * One retry per step is the contract: the adapter re-ranks accounts on every
+ * request, so a single retry IS "try another account". Without this guard a
+ * pool whose every member fails would retry forever and never reach the model
+ * rotation that exists for exactly that case. Bounded per process; a fresh
+ * process starts empty, which is correct (new turn, new budget).
+ */
+const poolRetried = new Set();
+
+/** Drop entries older than the current turn to keep the set flat. */
+function prunePoolRetries(turn) {
+  for (const key of poolRetried) {
+    const at = Number.parseInt(String(key).split(':')[0], 10);
+    if (Number.isFinite(at) && at < turn) poolRetried.delete(key);
+  }
+}
+
+/** Regions the workbuddy plugin keeps separate pools for. */
+const WORKBUDDY_REGIONS = ['cn', 'global'];
+
+/**
+ * Which region a workbuddy provider id belongs to. The plugin publishes
+ * "workbuddy" (cn) and "workbuddy-global"; anything else defaults to cn, which
+ * is also the region `regionStateOf` treats as the fallback bucket.
+ */
+function workbuddyRegionOf(provider) {
+  return /global/i.test(provider) ? 'global' : 'cn';
+}
+
+/** Read one region's pool preference block, tolerantly. */
+function workbuddyPoolPrefs(ctx, provider) {
+  try {
+    const settings = ctx.get?.('settings');
+    if (settings === undefined) return undefined;
+    // The pool block lives in the workbuddy plugin's OWN Cordis entry config
+    // (cordis.patch.yml → dsh-connect-workbuddy.config.regions.<region>.pool),
+    // not in a settings.yaml namespace. settings.describe() projects every live
+    // entry's effective config, keyed by entry id.
+    const rows = typeof settings.describe === 'function'
+      ? settings.describe({ redactSecrets: true })
+      : [];
+    if (!Array.isArray(rows)) return undefined;
+    const row = rows.find((entry) => typeof entry?.ns === 'string' && /workbuddy/i.test(entry.ns));
+    if (row === undefined) return undefined;
+    const config = row.value;
+    if (config === null || typeof config !== 'object') return undefined;
+    const region = workbuddyRegionOf(provider);
+    const regions = config.regions;
+    // Two shapes exist: the region-split one (regions.<cn|global>.pool) and the
+    // pre-region-split flat one (config.pool, cn only). Fall back to the flat
+    // shape only for cn, mirroring the plugin's own regionStateOf.
+    const state = regions !== null && typeof regions === 'object'
+      ? regions[region]
+      : (region === 'cn' ? config : undefined);
+    if (state === null || typeof state !== 'object') return undefined;
+    const pool = state.pool;
+    if (pool === null || typeof pool !== 'object') return undefined;
+    const members = Array.isArray(pool.memberAccountIds)
+      ? pool.memberAccountIds.filter((id) => typeof id === 'string' && id.length > 0)
+      : [];
+    return { enabled: pool.enabled === true, members };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether the failing workbuddy route still has account-pool headroom, i.e.
+ * rotating the MODEL now would cut the pool short.
+ *
+ * The pool ranks members itself and excludes measured-unusable ones; from here
+ * we can only see "is the pool on, and does it hold more than the one account
+ * that just failed". A single-member pool has nowhere to fail over to, so it
+ * does NOT block rotation — that is the honest reading of "the pool has no
+ * other account".
+ */
+function workbuddyPoolHasHeadroom(ctx, provider) {
+  if (!WORKBUDDY_PROVIDER_PATTERN.test(provider)) return false;
+  const prefs = workbuddyPoolPrefs(ctx, provider);
+  if (prefs === undefined || !prefs.enabled) return false;
+  return prefs.members.length > 1;
+}
+
 function registerRecovery(ctx) {
   ctx.on('agent/request-error', async (payload, next) => {
     const { agent, failure } = payload ?? {};
@@ -572,6 +680,40 @@ function registerRecovery(ctx) {
     const sessionId = agent?.id;
     if (!sessionEnabledFor(sessionId) || agent === undefined) return next();
     if (!isModelSideFailure(failure)) return next();
+
+    // WorkBuddy account pool FIRST. When the failing route is a workbuddy
+    // provider whose pool is enabled and still holds another member, the
+    // correct recovery is an ACCOUNT switch — the adapter re-ranks accounts
+    // before every request, so a retry lands on a different account. Rotating
+    // the MODEL here would cut the pool short: "pool on, yet one account
+    // failing jumps straight to the next model". Only a pool with nowhere
+    // left to go (single member / disabled) falls through to model rotation.
+    const failingRoute = durableSelection(ctx, agent);
+    const failingProvider = failingRoute?.provider ?? '';
+    if (workbuddyPoolHasHeadroom(ctx, failingProvider)) {
+      // ONE pool retry per step, ever. The adapter re-ranks accounts before
+      // every request, so a single retry is what "try another account" means;
+      // retrying again would loop forever on a pool whose every member is
+      // failing, and the whole point is to STOP jumping to another model
+      // before the pool has had its turn — not to spin.
+      const poolKey = `${payload.turn}:${payload.step}`;
+      prunePoolRetries(payload.turn);
+      if (!poolRetried.has(poolKey)) {
+        poolRetried.add(poolKey);
+        const prefs = workbuddyPoolPrefs(ctx, failingProvider);
+        ctx.logger?.warn?.(
+          `[model-rotation] workbuddy account pool has headroom (${prefs?.members.length ?? '?'} members, provider ${failingProvider}) — retrying on another ACCOUNT before touching the model (${failure?.code ?? 'UNKNOWN'})`,
+        );
+        // Route is deliberately UNCHANGED: the account switch happens inside
+        // the adapter (prepareAccount re-ranks), so the frozen step selection
+        // stays valid and no invariant is touched.
+        return { kind: 'retry' };
+      }
+      ctx.logger?.warn?.(
+        `[model-rotation] account pool already retried for step ${poolKey} and still failing — falling through to model rotation`,
+      );
+    }
+
     const orderLength = config.order.length;
     if (orderLength === 0) return next();
     if (orderLength === 1) return next(); // nothing to rotate to; avoid a pointless validation call
