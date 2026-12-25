@@ -65,7 +65,7 @@ dsh plugin --profile desktop add "https://github.com/User-Clb/dsh-model-rotation
   "enabled": true,
   "order": [
     { "provider": "workbuddy", "model": "deepseek-v4.1-flash" },
-    { "provider": "nvapi", "model": "z-ai/glm-5.3-flash" },
+    { "provider": "nvapi", "model": "z-ai/glm-5.3-flash", "reasoningEffort": "high" },
     { "provider": "bigmodel", "model": "glm-4.7-flash" }
   ],
   "maxCycles": 3,
@@ -81,6 +81,8 @@ dsh plugin --profile desktop add "https://github.com/User-Clb/dsh-model-rotation
 | `maxCycles` | 窗口内允许的完整循环轮数上限（默认 3） |
 | `cycleWindowMs` | 循环窗口时长（默认 30 分钟） |
 | `catalog` | 面板展示用的目录快照（自动维护） |
+
+**逐行推理等级**：轮换列表每一行都可单独设置推理等级，面板下拉直接选。选择随该行模型一起持久化，轮换到它时作为请求的推理等级发出——以模型实际支持为准：切换时先解析该模型能力，支持就按设置发，不支持就退化为适配器默认值（完全不支持推理的模型则不带 effort），不会因为无效的 effort id 让请求失败。
 
 ### 工作原理
 
