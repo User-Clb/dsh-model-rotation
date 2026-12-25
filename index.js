@@ -545,14 +545,23 @@ async function applySelection(ctx, agent, row) {
  * gets the full request + retry flow; a candidate that exhausts its own retry
  * budget rotates past on its next failure.
  */
-async function rotateToNext(ctx, agent, currentIndex) {
+async function rotateToNext(ctx, agent, currentIndex, skip) {
   const orderLength = config.order.length;
+  let skipped = 0;
   for (let offset = 1; offset <= orderLength; offset += 1) {
     const row = config.order[(currentIndex + offset) % orderLength];
     const isSameRoute = currentIndex >= 0
       && row.provider === config.order[currentIndex].provider
       && row.model === config.order[currentIndex].model;
     if (isSameRoute) continue;
+    // A route already proven unusable in this session (its switch was blocked
+    // by compaction, or it has no declared context capacity) must not be
+    // re-entered: retrying it reproduces the exact same failure and burns the
+    // cycle budget without ever producing an answer.
+    if (skip !== undefined && skip.has(`${row.provider}/\u0000/${row.model}`)) {
+      skipped += 1;
+      continue;
+    }
     try {
       const selection = await applySelection(ctx, agent, row);
       return { row, selection };
@@ -561,6 +570,9 @@ async function rotateToNext(ctx, agent, currentIndex) {
         `[model-rotation] candidate ${row.provider}/${row.model} failed to install: ${String(error instanceof Error ? error.message : error).slice(0, 160)}`,
       );
     }
+  }
+  if (skipped > 0) {
+    ctx.logger?.warn?.(`[model-rotation] ${skipped} candidate(s) skipped: their previous switch was blocked`);
   }
   return undefined;
 }
@@ -598,6 +610,77 @@ const WORKBUDDY_PROVIDER_PATTERN = /^workbuddy/i;
  * process starts empty, which is correct (new turn, new budget).
  */
 const poolRetried = new Set();
+
+/**
+ * Routes whose model SWITCH was rejected by pre-step context compaction
+ * ("Cannot switch to <provider>/<model>: context compaction failed: ..."),
+ * per session, with a timestamp so the memory expires.
+ *
+ * This is a distinct failure family from a model outage: the switch is refused
+ * BEFORE any request is sent, because compaction could not run — either the
+ * target adapter declares no contextWindow ("no context capacity"), or the
+ * summarizer call landed on a route that is itself dead (rate-limited, or a
+ * model removed from its provider's catalog). Rotating into the same target
+ * again reproduces the identical refusal, which is what produced the repeated
+ * MODEL_SWITCH_COMPACTION_FAILED loop observed in the field. Remembering the
+ * refused target lets rotation step over it instead of hammering it.
+ */
+const blockedRoutes = new Map(); // sessionId -> Map<key, atMs>
+const BLOCKED_ROUTE_TTL_MS = 30 * 60 * 1000;
+
+/** "provider<NUL>model" key, matching the skip set used by rotateToNext. */
+function routeKeyOf(provider, model) {
+  return `${provider}/\u0000/${model}`;
+}
+
+/**
+ * Read the refused target out of a MODEL_SWITCH_COMPACTION_FAILED message:
+ * "Cannot switch to <provider>/<model>: context compaction failed: ...".
+ * Returns undefined when the message does not name one.
+ */
+function parseSwitchBlockedTarget(failure) {
+  const text = typeof failure?.message === 'string' ? failure.message : '';
+  const match = /Cannot switch to ([^\s/]+)\/([^\s:，。]+)/.exec(text);
+  if (match === null) return undefined;
+  return { provider: match[1], model: match[2] };
+}
+
+/** Whether this failure is a switched-route refusal by compaction. */
+function isSwitchBlockedFailure(failure) {
+  if (failure === null || typeof failure !== 'object') return false;
+  const code = typeof failure.code === 'string' ? failure.code.toUpperCase() : '';
+  if (code === 'MODEL_SWITCH_COMPACTION_FAILED') return true;
+  const text = typeof failure.message === 'string' ? failure.message : '';
+  return /context compaction failed/i.test(text) && /Cannot switch to/i.test(text);
+}
+
+/** Record one refused target for a session, pruning expired entries. */
+function recordBlockedRoute(sessionId, provider, model) {
+  if (sessionId === undefined || provider === undefined || model === undefined) return;
+  const now = Date.now();
+  let routes = blockedRoutes.get(sessionId);
+  if (routes === undefined) {
+    routes = new Map();
+    blockedRoutes.set(sessionId, routes);
+  }
+  for (const [key, at] of routes) {
+    if (now - at > BLOCKED_ROUTE_TTL_MS) routes.delete(key);
+  }
+  routes.set(routeKeyOf(provider, model), now);
+}
+
+/** Current skip set for a session (empty set when nothing is blocked). */
+function blockedRoutesOf(sessionId) {
+  const routes = blockedRoutes.get(sessionId);
+  if (routes === undefined) return new Set();
+  const now = Date.now();
+  const live = new Set();
+  for (const [key, at] of routes) {
+    if (now - at > BLOCKED_ROUTE_TTL_MS) routes.delete(key);
+    else live.add(key);
+  }
+  return live;
+}
 
 /** Drop entries older than the current turn to keep the set flat. */
 function prunePoolRetries(turn) {
@@ -725,7 +808,7 @@ function registerRecovery(ctx) {
       );
       return next();
     }
-    const rotated = await rotateToNext(ctx, agent, currentIndex);
+    const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
     if (rotated === undefined) {
       ctx.logger?.warn?.('[model-rotation] no valid rotation candidate (all rejected by resolveCallConfig)');
       return next();
@@ -838,7 +921,31 @@ function registerErrorWatch(ctx) {
         );
         return;
       }
-      if (!isModelSideFailure(failure)) return;
+      // A switch REFUSED by pre-step compaction ("Cannot switch to X/Y:
+      // context compaction failed: ...") is the one family where the target
+      // itself is the problem: either its adapter declares no contextWindow, or
+      // the summariser call landed on an already-dead route. Remember the
+      // refused target so rotation steps over it, then rotate onward — the
+      // refusal otherwise repeats identically on every step and no request is
+      // ever sent.
+      if (isSwitchBlockedFailure(failure)) {
+        const refused = parseSwitchBlockedTarget(failure);
+        if (refused !== undefined) {
+          recordBlockedRoute(sessionId, refused.provider, refused.model);
+        }
+        const message = String(failure?.message ?? '');
+        const cause = /no context capacity/i.test(message)
+          ? 'target adapter declares no contextWindow (configure it, or leave this model out of the list)'
+          : /summary is not smaller than the shadowed content/i.test(message)
+            ? 'the target route cannot shrink this conversation below its own window (window too small for even one compaction chunk) — omit this model or give it a larger contextWindow'
+            : /has no configured model|not found/i.test(message)
+              ? 'the summariser route no longer exists in its provider catalog (pin summarizationProvider/summarizationModel to a healthy route)'
+              : 'the summariser route is itself failing (rate limit / quota)';
+        ctx.logger?.warn?.(
+          `[model-rotation] model switch blocked by context compaction${refused === undefined ? '' : ` (${refused.provider}/${refused.model})`} — ${cause}; the refused target is skipped from now on`,
+        );
+      } else if (!isModelSideFailure(failure)) return;
+
       const current = durableSelection(ctx, agent);
       const currentIndex = current === undefined ? -1 : findInOrder(current);
       if (!cycleBudgetAvailable(sessionId, orderLength)) {
@@ -847,7 +954,7 @@ function registerErrorWatch(ctx) {
         );
         return;
       }
-      const rotated = await rotateToNext(ctx, agent, currentIndex);
+      const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
       if (rotated === undefined) return;
       recordSwitch(sessionId);
       ctx.logger?.warn?.(
