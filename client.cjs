@@ -794,27 +794,6 @@ window.__ModuleLoader__.load({
                 : null,
               h(
                 "div",
-                { style: styles.row },
-                h("span", { style: styles.label }, "同模型重试次数"),
-                h("input", {
-                  type: "number",
-                  min: 0,
-                  max: 10,
-                  value: config?.maxRetriesPerRoute ?? 2,
-                  disabled: !config,
-                  style: styles.input,
-                  onChange: (event) => {
-                    const value = Number(event.target.value);
-                    setConfig((c) => (c ? { ...c, maxRetriesPerRoute: value } : c));
-                    scheduleSave({ maxRetriesPerRoute: value });
-                  },
-                  onBlur: (event) => flushSave({ maxRetriesPerRoute: Number(event.target.value) }),
-                  onKeyDown: (event) => { if (event.key === "Enter") event.currentTarget.blur(); },
-                }),
-                h("span", { style: styles.hint }, "异常时先在当前模型重试，超过次数再切换下一个模型；0 = 异常立即切换"),
-              ),
-              h(
-                "div",
                 { style: styles.list, ref: listRef },
                 order.length === 0
                   ? h("div", { style: styles.hint }, "轮换列表为空：从下方「选择平台 → 选择模型 → 添加」加入。")

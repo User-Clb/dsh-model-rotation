@@ -202,10 +202,6 @@ const DEFAULTS = Object.freeze({
   // 30 minutes), meaning short-term all models are unavailable.
   maxCycles: 3,
   cycleWindowMs: 30 * 60 * 1000,
-  // How many times the SAME route is retried after a transient failure before
-  // the plugin moves on to the next model. 0 disables same-route retries and
-  // makes every anomaly switch models immediately.
-  maxRetriesPerRoute: 2,
   catalog: [],
 });
 
@@ -281,7 +277,6 @@ function normalize(input = {}) {
     order: normalizeOrder(input.order),
     maxCycles: clampInt(input.maxCycles, 1, 20, DEFAULTS.maxCycles),
     cycleWindowMs: clampInt(input.cycleWindowMs, 60_000, 24 * 60 * 60 * 1000, DEFAULTS.cycleWindowMs),
-    maxRetriesPerRoute: clampInt(input.maxRetriesPerRoute, 0, 10, DEFAULTS.maxRetriesPerRoute),
     catalog: normalizeCatalog(input.catalog),
   };
 }
@@ -764,65 +759,6 @@ const poolRetried = new Set();
 const blockedRoutes = new Map(); // sessionId -> Map<key, atMs>
 const BLOCKED_ROUTE_TTL_MS = 30 * 60 * 1000;
 
-/**
- * Same-route retry counters, scoped to one (session, turn, step).
- *
- * The contract "有异常重试，重试超过次数下一个" needs a per-attempt budget:
- * the same route may be retried up to `config.maxRetriesPerRoute` times, and
- * only then does the plugin move to the next model. Scope is the same as the
- * kernel's own llm-retry bookkeeping (provider + policy key, durable through
- * the llm/retry projection) but kept here as process-local state: the plugin
- * must never append kernel-owned events to the session log.
- *
- * The counter is keyed by (sessionId, turn, step) and reset when the step
- * changes, so a long conversation does not inherit a stale budget — but the
- * SAME step keeps its counter across retries, which is exactly the intent:
- * N attempts on this route, then switch.
- */
-const routeRetries = new Map(); // `${sessionId}\u0000${turn}\u0000${step}` → count
-
-/** Key for the per-step retry counter. */
-function retryKeyOf(sessionId, turn, step) {
-  return `${sessionId}\u0000${turn}\u0000${step}`;
-}
-
-/**
- * How many same-route retries the given step has already consumed, and
- * whether one more is allowed.
- *
- * @returns {{ used: number, remaining: number, allowed: boolean }}
- */
-function retryBudget(sessionId, turn, step) {
-  const budget = config.maxRetriesPerRoute;
-  const key = retryKeyOf(sessionId, turn, step);
-  const used = routeRetries.get(key) ?? 0;
-  return { used, remaining: Math.max(0, budget - used), allowed: used < budget };
-}
-
-/** Record one consumed same-route retry for a step. */
-function recordRouteRetry(sessionId, turn, step) {
-  const key = retryKeyOf(sessionId, turn, step);
-  const used = (routeRetries.get(key) ?? 0) + 1;
-  routeRetries.set(key, used);
-  return used;
-}
-
-/**
- * Drop retry counters for steps that are no longer current. Called when a
- * step finishes (rotation or stream success) so the map stays bounded.
- */
-function pruneRouteRetries(sessionId, keepTurn, keepStep) {
-  const prefix = `${sessionId}\u0000`;
-  for (const key of routeRetries.keys()) {
-    if (!key.startsWith(prefix)) continue;
-    const rest = key.slice(prefix.length);
-    const [turn, step] = rest.split('\u0000');
-    if (Number(turn) < keepTurn || (Number(turn) === keepTurn && Number(step) < keepStep)) {
-      routeRetries.delete(key);
-    }
-  }
-}
-
 /** "provider<NUL>model" key, matching the skip set used by rotateToNext. */
 function routeKeyOf(provider, model) {
   return `${provider}/\u0000/${model}`;
@@ -964,6 +900,30 @@ function registerRecovery(ctx) {
     const verdict = classifyFailure(failure);
     if (verdict === FAILURE_IGNORE) return next();
 
+    // ── Hand the in-place retry to the retry mechanism ──────────────────────
+    // The retry step of the ladder belongs to dsh-retry-policy, which
+    // overrides the kernel's llm-retry policy for every provider (N attempts
+    // with backoff on the SAME route). This plugin owns the NEXT step of
+    // that ladder: switch to another model, and stop when the cycles are
+    // spent.
+    //
+    // The coordination is order-independent, because the decision is READ
+    // from the waterfall rather than assumed:
+    //   - { kind: 'retry' } → the retry mechanism still owns the in-place
+    //     attempt; we pass its decision straight through.
+    //   - undefined         → the retry budget is spent (or this failure is
+    //     outside its retryableCodes), so the escalation to the next model
+    //     belongs to us.
+    // The waterfall allows exactly one next() call, so it is consulted once,
+    // here, before any of our own decisions.
+    const retryDecision = await next();
+    if (retryDecision?.kind === 'retry') return retryDecision;
+    if (verdict === FAILURE_RETRY) {
+      ctx.logger?.warn?.(
+        `[model-rotation] transient failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — the retry budget is spent, switching to the next model (step ${payload.turn}/${payload.step})`,
+      );
+    }
+
     // WorkBuddy account pool FIRST. When the failing route is a workbuddy
     // provider whose pool is enabled and still holds another member, the
     // correct recovery is an ACCOUNT switch — the adapter re-ranks accounts
@@ -997,51 +957,31 @@ function registerRecovery(ctx) {
       );
     }
 
-    // ── Same-route retry ────────────────────────────────────────────────────
-    // The contract is "有异常重试，重试超过次数下一个": every anomaly gets a
-    // bounded number of attempts on the CURRENT route first. A same-route
-    // retry keeps the step's frozen selection untouched, so it cannot violate
-    // the kernel's per-step selection invariant.
-    if (verdict === FAILURE_RETRY) {
-      const budget = retryBudget(sessionId, payload.turn, payload.step);
-      if (budget.allowed) {
-        const used = recordRouteRetry(sessionId, payload.turn, payload.step);
-        ctx.logger?.warn?.(
-          `[model-rotation] transient failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — retrying the same route (attempt ${used}/${config.maxRetriesPerRoute}, step ${payload.turn}/${payload.step})`,
-        );
-        return { kind: 'retry' };
-      }
-      ctx.logger?.warn?.(
-        `[model-rotation] same-route retry budget spent (${budget.used}/${config.maxRetriesPerRoute}) — switching to the next model (step ${payload.turn}/${payload.step})`,
-      );
-    }
-
     const orderLength = config.order.length;
-    if (orderLength === 0) return next();
-    if (orderLength === 1) return next(); // nothing to rotate to; avoid a pointless validation call
+    // NOTE: next() was already called above (retryDecision) — calling it again
+    // would throw "next() called multiple times". Returning undefined
+    // surfaces the original failure, exactly as the plain next() would.
+    if (orderLength === 0) return undefined;
+    if (orderLength === 1) return undefined; // nothing to rotate to; avoid a pointless validation call
     const current = durableSelection(ctx, agent);
     const currentIndex = current === undefined ? -1 : findInOrder(current);
     if (!cycleBudgetAvailable(sessionId, orderLength)) {
       const reason = `轮次上限已用尽（${config.maxCycles} 轮 / ${Math.round(config.cycleWindowMs / 60000)} 分钟），异常仍未消失，轮换停止`;
       recordStop(sessionId, reason, payload.turn);
       ctx.logger?.warn?.(`[model-rotation] rotation STOPPED for session ${sessionId}: ${reason}`);
-      return next();
+      return undefined;
     }
     const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
     if (rotated === undefined) {
       const reason = '轮换列表中已无可用候选（其余模型均被切换拒绝或安装失败），轮换停止';
       recordStop(sessionId, reason, payload.turn);
       ctx.logger?.warn?.(`[model-rotation] ${reason}`);
-      return next();
+      return undefined;
     }
     recordSwitch(sessionId);
     // A successful switch means the chain is running again: drop the terminal
     // record so the UI no longer shows a stale "stopped" banner.
     clearStop(sessionId, payload.turn);
-    // The new route starts with a FRESH same-route retry budget: the previous
-    // route's exhaustion must not carry over to the model we switch to.
-    routeRetries.delete(retryKeyOf(sessionId, payload.turn, payload.step));
-    pruneRouteRetries(sessionId, payload.turn, payload.step);
     ctx.logger?.warn?.(
       `[model-rotation] model failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — rotated to ${rotated.selection.provider}/${rotated.selection.model} (step ${payload.turn}/${payload.step})`,
     );
@@ -1062,7 +1002,11 @@ function registerRecovery(ctx) {
     ctx.logger?.warn?.(
       `[model-rotation] no step-scoped selection capture for step ${payload.turn}/${payload.step} — route rotated for the next step; surfacing this failure instead of retrying a frozen dead route`,
     );
-    return next();
+    // The waterfall was already consulted above (retryDecision); returning
+    // undefined here surfaces the original failure to the kernel, which
+    // rethrows it. Calling next() a second time would throw
+    // "next() called multiple times".
+    return undefined;
   });
 }
 
@@ -1175,21 +1119,23 @@ function registerErrorWatch(ctx) {
       } else {
         // Everything else on this channel is judged by the same three-way
         // classifier as the request-error path: ignore / same-route retry /
-        // rotate. This channel is an EMIT (no recovery decision), so a
-        // same-route retry cannot be performed here — the turn is already
-        // lost. We therefore only remember the attempt so the NEXT step
-        // inherits the right budget, and rotate the durable selection now.
+        // rotate.
+        //
+        // "本轮运行失败" lands HERE: an adapter preflight rejection (bad
+        // request, expired credential, quota) throws before the stream
+        // starts, so the agent/request-error waterfall never runs and the
+        // retry policy (dsh-retry-policy) never sees it. This channel is an
+        // EMIT and carries no recovery decision, so an in-place retry of the
+        // SAME turn is impossible — the turn is already lost. What we CAN do
+        // is switch the durable model now, so the next request (the user's
+        // next message, or the step that follows) dispatches on a different
+        // route. That is the escalation step of the same ladder: retry (by
+        // the retry policy, when it applies) → switch model → stop.
         const verdict = classifyFailure(failure);
         if (verdict === FAILURE_IGNORE) return;
-        if (verdict === FAILURE_RETRY) {
-          const budget = retryBudget(sessionId, payload.turn, payload.step);
-          if (budget.allowed) {
-            const used = recordRouteRetry(sessionId, payload.turn, payload.step);
-            ctx.logger?.warn?.(
-              `[model-rotation] transient pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — attempt ${used}/${config.maxRetriesPerRoute} spent on this route; the turn is lost, so the next request retries the same route`,
-            );
-          }
-        }
+        ctx.logger?.warn?.(
+          `[model-rotation] pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — the retry policy does not cover preflight rejections, so the model is switched directly`,
+        );
       }
 
       const current = durableSelection(ctx, agent);

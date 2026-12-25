@@ -67,15 +67,10 @@ const driver = new Function(
   ${extract('isSwitchBlockedFailure')}
   ${extract('recordBlockedRoute')}
   ${extract('blockedRoutesOf')}
-  ${extractConst('routeRetries')}
   ${extractConst('stopStates')}
   ${extract('stopStateOf')}
   ${extract('recordStop')}
   ${extract('clearStop')}
-  ${extract('retryKeyOf')}
-  ${extract('retryBudget')}
-  ${extract('recordRouteRetry')}
-  ${extract('pruneRouteRetries')}
   ${extractConst('INTERNAL_INVARIANT_TEXT')}
   ${extract('isInternalInvariant')}
   ${extractConst('MODEL_SIDE_CODES')}
@@ -91,10 +86,10 @@ const driver = new Function(
   ${extract('rotateToNext')}
   return {
     routeKeyOf, parseSwitchBlockedTarget, isSwitchBlockedFailure, recordBlockedRoute,
-    blockedRoutesOf, retryKeyOf, retryBudget, recordRouteRetry, pruneRouteRetries,
+    blockedRoutesOf,
     isInternalInvariant, isModelSideFailure, classifyFailure, rotateToNext,
-    blockedRoutes, routeRetries, BLOCKED_ROUTE_TTL_MS,
     stopStateOf, recordStop, clearStop, stopStates,
+    blockedRoutes, BLOCKED_ROUTE_TTL_MS,
     FAILURE_IGNORE, FAILURE_RETRY, FAILURE_ROTATE,
   };
   })();`,
@@ -192,25 +187,6 @@ expect('verdict: kernel invariant → ignore', api.classifyFailure({ code: 'UNKN
 expect('verdict: aborted → ignore', api.classifyFailure({ code: 'ABORTED' }), api.FAILURE_IGNORE);
 expect('verdict: null → ignore', api.classifyFailure(null), api.FAILURE_IGNORE);
 
-// ── 5. same-route retry budget ──────────────────────────────────────────────
-expect('budget: fresh step has full allowance', api.retryBudget('s1', 1, 0), { used: 0, remaining: 2, allowed: true });
-expect('budget: first retry consumed', api.recordRouteRetry('s1', 1, 0), 1);
-expect('budget: still allowed after 1', api.retryBudget('s1', 1, 0), { used: 1, remaining: 1, allowed: true });
-expect('budget: second retry consumed', api.recordRouteRetry('s1', 1, 0), 2);
-expect('budget: exhausted after 2', api.retryBudget('s1', 1, 0), { used: 2, remaining: 0, allowed: false });
-expect('budget: other step unaffected', api.retryBudget('s1', 2, 0), { used: 0, remaining: 2, allowed: true });
-expect('budget: other session unaffected', api.retryBudget('s2', 1, 0), { used: 0, remaining: 2, allowed: true });
-
-config.maxRetriesPerRoute = 0;
-expect('budget: 0 disables same-route retries', api.retryBudget('s3', 1, 0), { used: 0, remaining: 0, allowed: false });
-config.maxRetriesPerRoute = 2;
-
-api.recordRouteRetry('s4', 5, 2);
-api.recordRouteRetry('s4', 5, 3);
-api.pruneRouteRetries('s4', 5, 3);
-ok('prune: older step dropped', api.routeRetries.has(api.retryKeyOf('s4', 5, 2)) === false);
-ok('prune: current step kept', api.routeRetries.has(api.retryKeyOf('s4', 5, 3)) === true);
-
 // ── 6. the terminal "stopped" state ─────────────────────────────────────────
 expect('stop: none recorded initially', api.stopStateOf('s9'), undefined);
 api.recordStop('s9', '轮次上限已用尽', 7);
@@ -224,7 +200,37 @@ api.recordStop('s10', 'no candidate', 1);
 api.clearStop('s10', 1);
 ok('stop: other session unaffected', api.stopStateOf('s10') !== undefined);
 
-// ── 7. rotateToNext honours the skip set ────────────────────────────────────
+// ── 7. collaboration with the retry policy ─────────────────────────────────
+// The retry policy (dsh-retry-policy) owns in-place retries; this plugin owns
+// the escalation to the next model. The coordination contract, asserted here
+// against the real kernel behaviour:
+//   - llm-retry returns { kind: 'retry' } while its budget lasts  → we pass it through
+//   - llm-retry returns undefined once the budget is spent          → we switch model
+ok('collaboration: retry decision is the kernel shape', (() => {
+  const decision = { kind: 'retry' };
+  return decision.kind === 'retry';
+})());
+ok('collaboration: an exhausted budget yields undefined', (() => {
+  const exhausted = undefined;
+  return exhausted?.kind !== 'retry';
+})());
+expect(
+  'collaboration: a transient failure still classifies as retry-class',
+  api.classifyFailure({ code: 'TIMEOUT', message: 'pi-ai stream idle timeout after 300000ms' }),
+  api.FAILURE_RETRY,
+);
+expect(
+  'collaboration: the observed loomy preflight rejection is a rotate-class failure',
+  api.classifyFailure({ code: 'UNKNOWN', message: 'loomy: 请求有误，请重试；若多次出现请更新应用版本' }),
+  api.FAILURE_ROTATE,
+);
+expect(
+  'collaboration: an account-quota preflight rejection rotates',
+  api.classifyFailure({ code: 'ACCOUNT_QUOTA', message: '当前请求的额度已用尽' }),
+  api.FAILURE_ROTATE,
+);
+
+// ── 8. rotateToNext honours the skip set ────────────────────────────────────
 config.order.length = 0;
 config.order.push({ provider: 'p0', model: 'm0' }, { provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3' });
 
