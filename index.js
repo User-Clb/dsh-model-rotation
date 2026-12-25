@@ -628,8 +628,17 @@ async function applySelection(ctx, agent, row) {
     try {
       const info = await ctx.llm.resolveModelInfo(row.provider, row.model);
       const reasoning = info?.reasoning;
-      if (reasoning !== undefined && !reasoning.efforts.some((candidate) => candidate.id === effort)) {
-        effort = reasoning.defaultEffort;
+      // reasoning === undefined → the model takes no effort at all: the stored
+      // effort cannot be honoured, so it is dropped rather than sent.
+      if (reasoning === undefined) {
+        effort = undefined;
+      } else {
+        const offered = Array.isArray(reasoning.efforts)
+          ? reasoning.efforts.map((candidate) => candidate?.id).filter((id) => typeof id === 'string')
+          : [];
+        if (!offered.includes(effort)) {
+          effort = typeof reasoning.defaultEffort === 'string' ? reasoning.defaultEffort : undefined;
+        }
       }
     } catch {
       // Unknown capabilities — keep the stored effort; the request decides.
@@ -1339,6 +1348,53 @@ function readWorkbuddyBadges() {
 }
 
 /** Build the display catalog from the live llm service (all providers/models). */
+/**
+ * Cached reasoning-effort options per provider/model, used by the "efforts"
+ * RPC endpoint. The UI asks for every rotation row, so a 15-model list would
+ * otherwise issue 15 capability lookups on every open.
+ *
+ * A model that resolves to "no reasoning at all" is cached too — that answer
+ * is stable, and the request is the real arbiter of whether the model works.
+ */
+const effortOptionsCache = new Map(); // provider\u0000model → options
+
+/**
+ * Resolve the reasoning-effort options of one model, with the adapter's own
+ * labels. Never throws: an unresolvable model reports "no explicit options",
+ * so the UI stays usable and the request itself decides.
+ */
+async function resolveEffortOptions(llm, provider, model) {
+  const key = `${provider}\u0000${model}`;
+  const cached = effortOptionsCache.get(key);
+  if (cached !== undefined) return cached;
+  const none = { provider, model, efforts: [], defaultEffort: null, supported: false };
+  let options = none;
+  try {
+    const info = await llm.resolveModelInfo(provider, model);
+    const reasoning = info?.reasoning;
+    // reasoning === undefined → the model takes no effort at all.
+    if (reasoning !== undefined && Array.isArray(reasoning.efforts) && reasoning.efforts.length > 0) {
+      const efforts = reasoning.efforts
+        .filter((e) => typeof e?.id === 'string' && e.id.length > 0)
+        .map((e) => ({
+          id: e.id,
+          name: typeof e.name === 'string' && e.name.length > 0 ? e.name : e.id,
+        }));
+      options = {
+        provider,
+        model,
+        efforts,
+        defaultEffort: typeof reasoning.defaultEffort === 'string' ? reasoning.defaultEffort : null,
+        supported: efforts.length > 0,
+      };
+    }
+  } catch {
+    options = none;
+  }
+  effortOptionsCache.set(key, options);
+  return options;
+}
+
 async function buildCatalog(llm) {
   const groups = [];
   try {
@@ -1528,6 +1584,21 @@ async function handleRpc(request) {
       persistConfig(config);
       return success(body.rpcId, { catalog, ...publicConfig(sessionId) });
     }
+    if (wrapped.endpoint === 'efforts') {
+      // The reasoning-effort options one model accepts. The catalog does not
+      // carry them, so they are resolved per provider/model through the
+      // kernel's own capability lookup (resolveModelInfo).
+      const provider = typeof wrapped.payload?.provider === 'string' ? wrapped.payload.provider : '';
+      const model = typeof wrapped.payload?.model === 'string' ? wrapped.payload.model : '';
+      if (provider.length === 0 || model.length === 0) {
+        return failure(body.rpcId, 'invalid-request', 'provider and model are required');
+      }
+      const llm = ctxRef?.llm;
+      if (llm === undefined) {
+        return success(body.rpcId, { provider, model, efforts: [], defaultEffort: null, supported: false });
+      }
+      return success(body.rpcId, await resolveEffortOptions(llm, provider, model));
+    }
     if (wrapped.endpoint === 'set') {
       const patch = { ...(wrapped.payload ?? {}) };
       delete patch.sessionId;
@@ -1553,19 +1624,40 @@ async function handleRpc(request) {
       persistConfig(config);
       return success(body.rpcId, publicConfig(sessionId));
     }
+    if (wrapped.endpoint === 'setEffort') {
+      // Persist the reasoning effort of ONE rotation row. The effort is part
+      // of the row itself, so it travels with the model through every later
+      // rotation and is applied to the request whenever the model supports
+      // it (applySelection degrades an unsupported effort to the adapter
+      // default instead of failing the request).
+      const index = Number(wrapped.payload?.index);
+      const row = Number.isInteger(index) && index >= 0 && index < config.order.length
+        ? config.order[index]
+        : undefined;
+      if (row === undefined) {
+        return failure(body.rpcId, 'invalid-request', `no rotation row at index ${wrapped.payload?.index}`);
+      }
+      const raw = wrapped.payload?.effort;
+      const effort = typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+      const order = config.order.map((entry, i) => {
+        if (i !== index) return entry;
+        const next = { provider: entry.provider, model: entry.model };
+        if (effort !== undefined) next.reasoningEffort = effort;
+        return next;
+      });
+      config = normalize({ ...config, order });
+      persistConfig(config);
+      return success(body.rpcId, publicConfig(sessionId));
+    }
     if (wrapped.endpoint === 'reset') {
       // Reset THIS session's cycle record (no sessionId → all sessions).
       resetSwitchLog(sessionId);
-      // A manual reset also clears the terminal "stopped" state and the
-      // per-step retry counters: the operator asked for a clean slate.
+      // A manual reset also clears the terminal "stopped" state: the operator
+      // asked for a clean slate.
       if (sessionId === undefined || sessionId === null || sessionId === '') {
         stopStates.clear();
-        routeRetries.clear();
       } else {
         stopStates.delete(sessionId);
-        for (const key of routeRetries.keys()) {
-          if (key.startsWith(`${sessionId}\u0000`)) routeRetries.delete(key);
-        }
       }
       return success(body.rpcId, publicConfig(sessionId));
     }

@@ -83,11 +83,13 @@ const driver = new Function(
   ${extractConst('FAILURE_RETRY')}
   ${extractConst('FAILURE_ROTATE')}
   ${extract('classifyFailure')}
+  ${extract('normalizeOrder')}
   ${extract('rotateToNext')}
   return {
     routeKeyOf, parseSwitchBlockedTarget, isSwitchBlockedFailure, recordBlockedRoute,
     blockedRoutesOf,
     isInternalInvariant, isModelSideFailure, classifyFailure, rotateToNext,
+    normalizeOrder,
     stopStateOf, recordStop, clearStop, stopStates,
     blockedRoutes, BLOCKED_ROUTE_TTL_MS,
     FAILURE_IGNORE, FAILURE_RETRY, FAILURE_ROTATE,
@@ -230,7 +232,32 @@ expect(
   api.FAILURE_ROTATE,
 );
 
-// ── 8. rotateToNext honours the skip set ────────────────────────────────────
+// ── 9. the reasoning effort of a rotation row is persisted ─────────────────
+// The effort travels WITH the row: it is stored in the order entry, survives a
+// reload of the config file, and is applied to the request whenever the model
+// is selected (applySelection → agent.model.select({ reasoningEffort })).
+expect(
+  'effort: a row keeps its reasoning effort',
+  api.normalizeOrder([{ provider: 'p', model: 'm', reasoningEffort: 'high' }]),
+  [{ provider: 'p', model: 'm', reasoningEffort: 'high' }],
+);
+expect(
+  'effort: a row without one has no effort key',
+  api.normalizeOrder([{ provider: 'p', model: 'm' }]),
+  [{ provider: 'p', model: 'm' }],
+);
+expect(
+  'effort: blank effort is dropped, not stored as an empty string',
+  api.normalizeOrder([{ provider: 'p', model: 'm', reasoningEffort: '   ' }]),
+  [{ provider: 'p', model: 'm' }],
+);
+expect(
+  'effort: the effort survives a round trip through normalization',
+  api.normalizeOrder(api.normalizeOrder([{ provider: 'p', model: 'm', reasoningEffort: 'medium' }])),
+  [{ provider: 'p', model: 'm', reasoningEffort: 'medium' }],
+);
+
+// ── 10. rotateToNext honours the skip set ───────────────────────────────────
 config.order.length = 0;
 config.order.push({ provider: 'p0', model: 'm0' }, { provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3' });
 

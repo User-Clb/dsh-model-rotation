@@ -210,6 +210,23 @@ window.__ModuleLoader__.load({
         lineHeight: "16px",
         whiteSpace: "nowrap",
       },
+      effortSelect: {
+        flex: "none",
+        height: "18px",
+        padding: "0 4px",
+        borderRadius: "6px",
+        border: "1px solid var(--dsw-alias-border-l2, #d9d9d9)",
+        background: "var(--dsw-alias-bg-layer-1, #fff)",
+        color: "var(--dsw-alias-label-secondary, #666)",
+        fontSize: "10px",
+        lineHeight: "16px",
+        maxWidth: "110px",
+        cursor: "pointer",
+      },
+      effortSelectDisabled: {
+        opacity: "0.5",
+        cursor: "default",
+      },
       add: {
         display: "flex",
         alignItems: "center",
@@ -298,7 +315,7 @@ window.__ModuleLoader__.load({
       return (catalog ?? []).filter((g) => (g.models ?? []).length > 0);
     }
 
-    function Row({ row, index, isCurrent, dragging, over, disabled, display, onGripDown, onUse, onRemove }) {
+    function Row({ row, index, isCurrent, dragging, over, disabled, display, efforts, onGripDown, onUse, onRemove, onEffort }) {
       const info = display.get(`${row.provider}\u0000${row.model}`);
       // Full display name (with multiplier / 免费 wording) instead of the raw id.
       const shown = info?.modelName && info.modelName !== row.model ? info.modelName : row.model;
@@ -345,7 +362,35 @@ window.__ModuleLoader__.load({
             badge,
           ),
         ),
-        row.reasoningEffort ? h("span", { style: styles.hint }, row.reasoningEffort) : null,
+        h(
+          "select",
+          {
+            style: {
+              ...styles.effortSelect,
+              ...(efforts === undefined || efforts?.supported === false ? styles.effortSelectDisabled : null),
+            },
+            title: efforts === undefined
+              ? "正在读取该模型支持的推理等级…"
+              : efforts?.supported === false
+                ? "该模型不支持推理等级，将使用模型默认值"
+                : "推理等级（随该模型持久化，轮换到它时作为请求的推理等级）",
+            disabled: disabled || efforts === undefined || efforts?.supported === false,
+            value: row.reasoningEffort ?? "",
+            onChange: (event) => onEffort(index, event.target.value === "" ? undefined : event.target.value),
+          },
+          h(
+            "option",
+            { value: "", key: "" },
+            efforts === undefined ? "载入中…" : efforts?.supported === false ? "无推理等级" : "默认",
+          ),
+          ...(efforts?.efforts ?? []).map((effort) =>
+            h(
+              "option",
+              { value: effort.id, key: effort.id },
+              effort.name && effort.name !== effort.id ? `${effort.name} (${effort.id})` : effort.id,
+            ),
+          ),
+        ),
         isCurrent ? h("span", { style: styles.badge, title: "当前模型" }) : null,
         isCurrent
           ? null
@@ -463,6 +508,73 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null);
 
       const activeRef = React.useRef(false);
+
+      // Reasoning-effort options per rotation row, keyed by provider/model.
+      // The catalog does not carry them, so each row's options are resolved
+      // on demand through the host's "efforts" endpoint. A row whose model
+      // takes no effort at all gets supported:false and its selector is
+      // disabled with the label "无推理等级".
+      const [effortOptions, setEffortOptions] = React.useState({});
+      const effortSeq = React.useRef(0);
+
+      const effortKey = (row) => `${row.provider}\u0000${row.model}`;
+
+      function loadEfforts(rows) {
+        const sequence = ++effortSeq.current;
+        const list = Array.isArray(rows) ? rows : [];
+        Promise.all(
+          list.map(async (row) => {
+            const key = effortKey(row);
+            if (effortOptions[key] !== undefined) return [key, effortOptions[key]];
+            try {
+              const value = await callRpc(
+                props.ctx,
+                "efforts",
+                { provider: row.provider, model: row.model },
+                20000,
+              );
+              return [key, value];
+            } catch {
+              return [key, { provider: row.provider, model: row.model, efforts: [], defaultEffort: null, supported: false }];
+            }
+          }),
+        ).then((pairs) => {
+          if (sequence !== effortSeq.current) return;
+          setEffortOptions((prev) => {
+            const next = { ...prev };
+            for (const [key, value] of pairs) next[key] = value;
+            return next;
+          });
+        });
+      }
+
+      React.useEffect(() => {
+        loadEfforts(config?.order ?? []);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [config?.order?.map((row) => effortKey(row)).join("|")]);
+
+      async function setEffort(index, effort) {
+        const sequence = ++requestSeq.current;
+        setBusy(true);
+        setError("");
+        try {
+          const next = await callRpc(props.ctx, "setEffort", {
+            index,
+            effort,
+            sessionId: props.sessionId ?? undefined,
+          });
+          if (sequence === requestSeq.current) {
+            setConfig(next);
+            markSaved();
+          }
+        } catch (reason) {
+          if (sequence === requestSeq.current) {
+            setError(String(reason?.message ?? reason));
+          }
+        } finally {
+          if (sequence === requestSeq.current) setBusy(false);
+        }
+      }
 
       function setOverIndex(index) {
         overIndexRef.current = index;
@@ -807,9 +919,11 @@ window.__ModuleLoader__.load({
                         over: overIndex === index,
                         disabled: busy,
                         display,
+                        efforts: effortOptions[`${row.provider}\u0000${row.model}`],
                         onGripDown: beginDrag,
                         onUse: useRow,
                         onRemove: removeRow,
+                        onEffort: setEffort,
                       }),
                     ),
               ),
