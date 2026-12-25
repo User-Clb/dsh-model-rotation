@@ -699,6 +699,9 @@ window.__ModuleLoader__.load({
       const order = config?.order ?? [];
       const currentKey = currentSelection ? `${currentSelection.provider}\u0000${currentSelection.model}` : null;
       const cycleCount = config?.cycleCount ?? 0;
+      // The chain's terminal state (budget spent, no candidate left). Shown as
+      // a banner so "轮换已停止" is visible instead of silently failing over.
+      const stopped = config?.stopped ?? null;
 
       // Rotation ON in this conversation → hide the composer's single-select
       // model seat; OFF → show it again. With an empty list there is nothing
@@ -781,6 +784,34 @@ window.__ModuleLoader__.load({
                   onKeyDown: (event) => { if (event.key === "Enter") event.currentTarget.blur(); },
                 }),
                 h("span", { style: styles.hint }, `本对话窗口内已完成 ${cycleCount} 轮`),
+              ),
+              stopped
+                ? h(
+                    "div",
+                    { style: styles.row },
+                    h("span", { style: styles.hint }, `⚠ ${stopped.reason}`),
+                  )
+                : null,
+              h(
+                "div",
+                { style: styles.row },
+                h("span", { style: styles.label }, "同模型重试次数"),
+                h("input", {
+                  type: "number",
+                  min: 0,
+                  max: 10,
+                  value: config?.maxRetriesPerRoute ?? 2,
+                  disabled: !config,
+                  style: styles.input,
+                  onChange: (event) => {
+                    const value = Number(event.target.value);
+                    setConfig((c) => (c ? { ...c, maxRetriesPerRoute: value } : c));
+                    scheduleSave({ maxRetriesPerRoute: value });
+                  },
+                  onBlur: (event) => flushSave({ maxRetriesPerRoute: Number(event.target.value) }),
+                  onKeyDown: (event) => { if (event.key === "Enter") event.currentTarget.blur(); },
+                }),
+                h("span", { style: styles.hint }, "异常时先在当前模型重试，超过次数再切换下一个模型；0 = 异常立即切换"),
               ),
               h(
                 "div",

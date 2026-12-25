@@ -1,5 +1,7 @@
 /**
- * Regression tests for the "switch blocked by pre-step compaction" handling.
+ * Regression tests for the failure-handling chain:
+ *
+ *   有异常重试 → 重试超过次数换下一个模型 → 超过设置轮次仍失败则停止
  *
  * Runs the REAL functions out of index.js (extracted textually, no bundler, no
  * DSH runtime) so the shipped code is what gets asserted.
@@ -32,7 +34,27 @@ function extract(name) {
   throw new Error(`unbalanced braces in ${name}`);
 }
 
-const piece = (name) => extract(name);
+/** Extract a top-level `const NAME = ...;` declaration (single statement). */
+function extractConst(name) {
+  const start = source.indexOf(`const ${name} =`);
+  if (start < 0) throw new Error(`const ${name} not found in index.js`);
+  let i = source.indexOf(';', start);
+  // a Set/array literal may contain ';' inside a string; scan properly
+  let inStr = false;
+  let quote = '';
+  for (let j = source.indexOf('=', start); j < source.length; j += 1) {
+    const ch = source[j];
+    if (inStr) {
+      if (ch === quote && source[j - 1] !== '\\') inStr = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = true; quote = ch; continue; }
+    if (ch === ';') { i = j; break; }
+  }
+  return source.slice(start, i + 1);
+}
+
+const config = { order: [], maxRetriesPerRoute: 2, maxCycles: 3, cycleWindowMs: 1800000 };
 
 const driver = new Function(
   'config',
@@ -40,24 +62,50 @@ const driver = new Function(
   'ctx',
   `return (async () => {
   ${source.slice(source.indexOf('const blockedRoutes = new Map();'), source.indexOf('const BLOCKED_ROUTE_TTL_MS = 30 * 60 * 1000;') + 'const BLOCKED_ROUTE_TTL_MS = 30 * 60 * 1000;'.length)}
-  ${piece('routeKeyOf')}
-  ${piece('parseSwitchBlockedTarget')}
-  ${piece('isSwitchBlockedFailure')}
-  ${piece('recordBlockedRoute')}
-  ${piece('blockedRoutesOf')}
-  ${piece('rotateToNext')}
-  return { routeKeyOf, parseSwitchBlockedTarget, isSwitchBlockedFailure, recordBlockedRoute, blockedRoutesOf, rotateToNext, blockedRoutes, BLOCKED_ROUTE_TTL_MS };
+  ${extract('routeKeyOf')}
+  ${extract('parseSwitchBlockedTarget')}
+  ${extract('isSwitchBlockedFailure')}
+  ${extract('recordBlockedRoute')}
+  ${extract('blockedRoutesOf')}
+  ${extractConst('routeRetries')}
+  ${extractConst('stopStates')}
+  ${extract('stopStateOf')}
+  ${extract('recordStop')}
+  ${extract('clearStop')}
+  ${extract('retryKeyOf')}
+  ${extract('retryBudget')}
+  ${extract('recordRouteRetry')}
+  ${extract('pruneRouteRetries')}
+  ${extractConst('INTERNAL_INVARIANT_TEXT')}
+  ${extract('isInternalInvariant')}
+  ${extractConst('MODEL_SIDE_CODES')}
+  ${extractConst('SAME_ROUTE_RETRY_CODES')}
+  ${extractConst('SAME_ROUTE_RETRY_TEXT')}
+  ${extractConst('MODEL_SIDE_TEXT')}
+  ${extractConst('NOT_MODEL_SIDE_TEXT')}
+  ${extract('isModelSideFailure')}
+  ${extractConst('FAILURE_IGNORE')}
+  ${extractConst('FAILURE_RETRY')}
+  ${extractConst('FAILURE_ROTATE')}
+  ${extract('classifyFailure')}
+  ${extract('rotateToNext')}
+  return {
+    routeKeyOf, parseSwitchBlockedTarget, isSwitchBlockedFailure, recordBlockedRoute,
+    blockedRoutesOf, retryKeyOf, retryBudget, recordRouteRetry, pruneRouteRetries,
+    isInternalInvariant, isModelSideFailure, classifyFailure, rotateToNext,
+    blockedRoutes, routeRetries, BLOCKED_ROUTE_TTL_MS,
+    stopStateOf, recordStop, clearStop, stopStates,
+    FAILURE_IGNORE, FAILURE_RETRY, FAILURE_ROTATE,
+  };
   })();`,
 );
 
-let order = [];
 let installs = [];
 const applySelection = async (ctx, agent, row) => {
   if (row.fail === true) throw new Error('install failed');
   installs.push(`${row.provider}/${row.model}`);
   return { provider: row.provider, model: row.model };
 };
-const config = { order };
 const ctx = { logger: { warn: () => {} } };
 const api = await driver(config, applySelection, ctx);
 
@@ -104,7 +152,7 @@ expect('parse: no context capacity', api.parseSwitchBlockedTarget({ message: 'Ca
 });
 expect('parse: unrelated message', api.parseSwitchBlockedTarget({ message: 'connection reset' }), undefined);
 
-// ── 2. failure classification ───────────────────────────────────────────────
+// ── 2. failure classification (switch-blocked family) ───────────────────────
 ok('classify: by code', api.isSwitchBlockedFailure({ code: 'MODEL_SWITCH_COMPACTION_FAILED', message: '' }) === true);
 ok('classify: lower-case code', api.isSwitchBlockedFailure({ code: 'model_switch_compaction_failed' }) === true);
 ok(
@@ -128,9 +176,57 @@ Date.now = realNow;
 api.recordBlockedRoute(undefined, 'a', 'b');
 ok('memory: no session id → no throw, nothing stored', api.blockedRoutes.get(undefined) === undefined);
 
-// ── 4. rotateToNext honours the skip set ────────────────────────────────────
-order.length = 0;
-order.push({ provider: 'p0', model: 'm0' }, { provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3' });
+// ── 4. three-way classification: ignore / retry / rotate ────────────────────
+expect('verdict: transient transport → retry', api.classifyFailure({ code: 'TRANSPORT', message: 'socket hang up' }), api.FAILURE_RETRY);
+expect('verdict: transient server → retry', api.classifyFailure({ code: 'SERVER', message: '500 internal server error' }), api.FAILURE_RETRY);
+expect('verdict: transient wording → retry', api.classifyFailure({ code: 'UNKNOWN', message: 'Bad Gateway' }), api.FAILURE_RETRY);
+expect('verdict: Chinese network wording → retry', api.classifyFailure({ code: 'UNKNOWN', message: '网络请求失败' }), api.FAILURE_RETRY);
+expect('verdict: rate limit → rotate (model-side, not transient-enough)', api.classifyFailure({ code: 'RATE_LIMIT', message: '429' }), api.FAILURE_ROTATE);
+expect('verdict: quota → rotate', api.classifyFailure({ code: 'ACCOUNT_QUOTA', message: '额度已用尽' }), api.FAILURE_ROTATE);
+expect('verdict: 请求有误 → rotate (payload-shaped, retrying in place is pointless)', api.classifyFailure({ code: 'UNKNOWN', message: 'loomy: 请求有误，请重试；若多次出现请更新应用版本' }), api.FAILURE_ROTATE);
+expect('verdict: INVALID_REQUEST code → rotate', api.classifyFailure({ code: 'INVALID_REQUEST', message: 'bad request' }), api.FAILURE_ROTATE);
+expect('verdict: context overflow → rotate', api.classifyFailure({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long' }), api.FAILURE_ROTATE);
+expect('verdict: user cancel → ignore', api.classifyFailure({ code: 'UNKNOWN', message: '用户取消了本轮' }), api.FAILURE_IGNORE);
+expect('verdict: content policy → ignore', api.classifyFailure({ code: 'UNKNOWN', message: '内容审核未通过' }), api.FAILURE_IGNORE);
+expect('verdict: kernel invariant → ignore', api.classifyFailure({ code: 'UNKNOWN', message: 'agent/request proposed X after step preparation fixed Y' }), api.FAILURE_IGNORE);
+expect('verdict: aborted → ignore', api.classifyFailure({ code: 'ABORTED' }), api.FAILURE_IGNORE);
+expect('verdict: null → ignore', api.classifyFailure(null), api.FAILURE_IGNORE);
+
+// ── 5. same-route retry budget ──────────────────────────────────────────────
+expect('budget: fresh step has full allowance', api.retryBudget('s1', 1, 0), { used: 0, remaining: 2, allowed: true });
+expect('budget: first retry consumed', api.recordRouteRetry('s1', 1, 0), 1);
+expect('budget: still allowed after 1', api.retryBudget('s1', 1, 0), { used: 1, remaining: 1, allowed: true });
+expect('budget: second retry consumed', api.recordRouteRetry('s1', 1, 0), 2);
+expect('budget: exhausted after 2', api.retryBudget('s1', 1, 0), { used: 2, remaining: 0, allowed: false });
+expect('budget: other step unaffected', api.retryBudget('s1', 2, 0), { used: 0, remaining: 2, allowed: true });
+expect('budget: other session unaffected', api.retryBudget('s2', 1, 0), { used: 0, remaining: 2, allowed: true });
+
+config.maxRetriesPerRoute = 0;
+expect('budget: 0 disables same-route retries', api.retryBudget('s3', 1, 0), { used: 0, remaining: 0, allowed: false });
+config.maxRetriesPerRoute = 2;
+
+api.recordRouteRetry('s4', 5, 2);
+api.recordRouteRetry('s4', 5, 3);
+api.pruneRouteRetries('s4', 5, 3);
+ok('prune: older step dropped', api.routeRetries.has(api.retryKeyOf('s4', 5, 2)) === false);
+ok('prune: current step kept', api.routeRetries.has(api.retryKeyOf('s4', 5, 3)) === true);
+
+// ── 6. the terminal "stopped" state ─────────────────────────────────────────
+expect('stop: none recorded initially', api.stopStateOf('s9'), undefined);
+api.recordStop('s9', '轮次上限已用尽', 7);
+ok('stop: recorded with reason', api.stopStateOf('s9').reason === '轮次上限已用尽');
+ok('stop: turn recorded', api.stopStateOf('s9').turn === 7);
+api.clearStop('s9', 7);
+ok('stop: same turn keeps the stop', api.stopStateOf('s9') !== undefined);
+api.clearStop('s9', 8);
+ok('stop: a NEW turn clears the stop (chain may resume)', api.stopStateOf('s9') === undefined);
+api.recordStop('s10', 'no candidate', 1);
+api.clearStop('s10', 1);
+ok('stop: other session unaffected', api.stopStateOf('s10') !== undefined);
+
+// ── 7. rotateToNext honours the skip set ────────────────────────────────────
+config.order.length = 0;
+config.order.push({ provider: 'p0', model: 'm0' }, { provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3' });
 
 installs = [];
 let out = await api.rotateToNext(ctx, {}, 0);
@@ -149,14 +245,14 @@ installs = [];
 out = await api.rotateToNext(ctx, {}, -1, new Set([api.routeKeyOf('p0', 'm0')]));
 expect('rotate: from unknown current, skip still applies', out.row.provider + '/' + out.row.model, 'p1/m1');
 
-order.length = 0;
-order.push({ provider: 'p0', model: 'm0' }, { provider: 'px', model: 'mx', fail: true }, { provider: 'p2', model: 'm2' });
+config.order.length = 0;
+config.order.push({ provider: 'p0', model: 'm0' }, { provider: 'px', model: 'mx', fail: true }, { provider: 'p2', model: 'm2' });
 installs = [];
 out = await api.rotateToNext(ctx, {}, 0);
 expect('rotate: install failure falls through to the next row', out.row.provider + '/' + out.row.model, 'p2/m2');
 
-order.length = 0;
-order.push({ provider: 'p0', model: 'm0' });
+config.order.length = 0;
+config.order.push({ provider: 'p0', model: 'm0' });
 out = await api.rotateToNext(ctx, {}, 0);
 expect('rotate: single-entry list has nowhere to go', out, undefined);
 
@@ -166,4 +262,4 @@ if (failures.length > 0) {
   for (const f of failures) console.error('  ✗ ' + f);
   process.exit(1);
 }
-console.log(`PASSED ${passed} assertions (switch-blocked)`);
+console.log(`PASSED ${passed} assertions (switch-blocked + failure-chain)`);

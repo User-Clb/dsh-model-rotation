@@ -70,6 +70,52 @@ const MODEL_SIDE_CODES = new Set([
   'UNKNOWN',
 ]);
 
+/**
+ * Failure classes that deserve a SAME-ROUTE retry before any model switch.
+ *
+ * The user-facing contract is "有异常重试，重试超过次数下一个" — every anomaly
+ * gets a bounded number of attempts on the CURRENT route first. These codes
+ * are transient-by-nature (a proxy hiccup, a channel hiccup, a gateway that
+ * answered 400 for a body it will accept on the next try), so retrying them
+ * in place is cheaper and safer than burning a rotation slot.
+ *
+ * A request-shaping 400 is deliberately NOT here: a payload the provider
+ * rejected will be rejected identically on the next try, so retrying it in
+ * place only delays the switch. Such failures go straight to the next model.
+ */
+const SAME_ROUTE_RETRY_CODES = new Set([
+  'TRANSPORT',
+  'SERVER',
+  'TIMEOUT',
+  'PROTOCOL',
+  'NETWORK',
+  'BAD_GATEWAY',
+  'GATEWAY_TIMEOUT',
+]);
+
+/**
+ * Message wording that marks a transient envelope worth a SAME-ROUTE retry.
+ * Kept narrow on purpose: the patterns here must describe something that can
+ * plausibly succeed on the next identical attempt.
+ */
+const SAME_ROUTE_RETRY_TEXT = [
+  /ECONNRESET|ETIMEDOUT|ECONNREFUSED|EAI_AGAIN|EPIPE|ENOTFOUND/,
+  /socket hang up/i,
+  /connection (reset|refused|timed? ?out|closed)/i,
+  /failed to (fetch|connect)/i,
+  /network (error|failure)/i,
+  /网络(请求)?失败/,
+  /网络失败/,
+  /代理连通/,
+  /渠道网络/,
+  /bad gateway/i,
+  /service unavailable/i,
+  /gateway timeout/i,
+  /temporarily (unavailable|overloaded)/i,
+  /server (is )?(busy|error|overloaded)/i,
+  /internal server error/i,
+];
+
 /** Message wording that marks a model-side outage even under an odd code. */
 const MODEL_SIDE_TEXT = [
   /429\b/,
@@ -156,6 +202,10 @@ const DEFAULTS = Object.freeze({
   // 30 minutes), meaning short-term all models are unavailable.
   maxCycles: 3,
   cycleWindowMs: 30 * 60 * 1000,
+  // How many times the SAME route is retried after a transient failure before
+  // the plugin moves on to the next model. 0 disables same-route retries and
+  // makes every anomaly switch models immediately.
+  maxRetriesPerRoute: 2,
   catalog: [],
 });
 
@@ -231,6 +281,7 @@ function normalize(input = {}) {
     order: normalizeOrder(input.order),
     maxCycles: clampInt(input.maxCycles, 1, 20, DEFAULTS.maxCycles),
     cycleWindowMs: clampInt(input.cycleWindowMs, 60_000, 24 * 60 * 60 * 1000, DEFAULTS.cycleWindowMs),
+    maxRetriesPerRoute: clampInt(input.maxRetriesPerRoute, 0, 10, DEFAULTS.maxRetriesPerRoute),
     catalog: normalizeCatalog(input.catalog),
   };
 }
@@ -317,6 +368,42 @@ function recordSwitch(sessionId) {
   log.push(now);
   const keep = Math.max(config.order.length * (config.maxCycles + 1), 64);
   if (log.length > keep) switchLogs.set(sessionId, log.slice(-keep));
+}
+
+/**
+ * Terminal state of the rotation chain for a session.
+ *
+ * The user contract ends with "超过设置轮次且还是失败异常则停止" — once the
+ * cycle budget is spent and the failure persists, the chain must STOP, not
+ * keep failing over. This record makes that stop explicit and observable:
+ *  - `reason` : why it stopped, in the user's language;
+ *  - `at`     : when it happened;
+ *  - `turn`   : the turn it happened in.
+ *
+ * The stop is scoped to the CURRENT turn: a fresh user message starts a new
+ * turn and the chain resumes, because "this window's models are all
+ * unavailable" is a short-term condition, not a permanent one.
+ */
+const stopStates = new Map(); // sessionId → { reason, at, turn }
+
+/** Read the terminal record of a session, if any. */
+function stopStateOf(sessionId) {
+  return stopStates.get(sessionId);
+}
+
+/** Record that the rotation chain stopped for this session/turn. */
+function recordStop(sessionId, reason, turn) {
+  stopStates.set(sessionId, { reason, at: Date.now(), turn });
+}
+
+/**
+ * Clear the terminal record when a new turn starts (the chain may resume).
+ */
+function clearStop(sessionId, turn) {
+  const state = stopStates.get(sessionId);
+  if (state === undefined) return;
+  if (turn === undefined || state.turn === undefined) return;
+  if (Number(turn) > Number(state.turn)) stopStates.delete(sessionId);
 }
 
 /** Cycle count for display — per session when known, aggregate otherwise. */
@@ -439,6 +526,55 @@ function isModelSideFailure(failure) {
   // even when the envelope also mentions an account or a model.
   if (NOT_MODEL_SIDE_TEXT.some((re) => re.test(text))) return false;
   return MODEL_SIDE_TEXT.some((re) => re.test(text));
+}
+
+/**
+ * The outcome class of one failure, in the order the user-facing contract
+ * demands: "有异常重试，重试超过次数下一个，超过设置轮次且还是失败异常则停止".
+ *
+ *  - 'ignore'  : not an anomaly at all (user cancel, content policy, kernel
+ *                 invariant). Nothing is retried and no model is switched.
+ *  - 'retry'   : transient anomaly — retry the SAME route, bounded.
+ *  - 'rotate'  : the route itself is at fault — switch to the next model.
+ */
+const FAILURE_IGNORE = 'ignore';
+const FAILURE_RETRY = 'retry';
+const FAILURE_ROTATE = 'rotate';
+
+/**
+ * Classify a failure into ignore / retry / rotate.
+ *
+ * The precedence matters:
+ *  1. kernel invariants and user cancellations never consume the budget;
+ *  2. a request-shaping 400 ("请求有误") rotates immediately — the payload
+ *     will be rejected identically, so retrying in place only wastes time;
+ *  3. transient envelopes retry in place first;
+ *  4. everything else that is model-side rotates.
+ */
+function classifyFailure(failure) {
+  if (failure === null || typeof failure !== 'object') return FAILURE_IGNORE;
+  if (isInternalInvariant(failure)) return FAILURE_IGNORE;
+
+  const code = typeof failure.code === 'string' ? failure.code.toUpperCase() : 'UNKNOWN';
+  if (code === 'ABORTED') return FAILURE_IGNORE;
+  if (code === 'IMAGE_OFFLOAD_REQUIRED') return FAILURE_IGNORE;
+
+  const text = typeof failure.message === 'string' ? failure.message : '';
+  // A user cancellation or a content-policy rejection is not an anomaly we
+  // may act on, even when the envelope also mentions an account or a model.
+  if (NOT_MODEL_SIDE_TEXT.some((re) => re.test(text))) return FAILURE_IGNORE;
+
+  // Request-shaping rejections: the SAME body will fail again. Switching
+  // models is the only useful move (a different adapter may accept it).
+  if (code === 'INVALID_REQUEST') return FAILURE_ROTATE;
+  if (/请求有误|请求无效|bad request/i.test(text)) return FAILURE_ROTATE;
+
+  if (SAME_ROUTE_RETRY_CODES.has(code)) return FAILURE_RETRY;
+  if (SAME_ROUTE_RETRY_TEXT.some((re) => re.test(text))) return FAILURE_RETRY;
+
+  if (code === 'CONTEXT_WINDOW_EXCEEDED') return FAILURE_ROTATE;
+  if (isModelSideFailure(failure)) return FAILURE_ROTATE;
+  return FAILURE_IGNORE;
 }
 
 /**
@@ -628,6 +764,65 @@ const poolRetried = new Set();
 const blockedRoutes = new Map(); // sessionId -> Map<key, atMs>
 const BLOCKED_ROUTE_TTL_MS = 30 * 60 * 1000;
 
+/**
+ * Same-route retry counters, scoped to one (session, turn, step).
+ *
+ * The contract "有异常重试，重试超过次数下一个" needs a per-attempt budget:
+ * the same route may be retried up to `config.maxRetriesPerRoute` times, and
+ * only then does the plugin move to the next model. Scope is the same as the
+ * kernel's own llm-retry bookkeeping (provider + policy key, durable through
+ * the llm/retry projection) but kept here as process-local state: the plugin
+ * must never append kernel-owned events to the session log.
+ *
+ * The counter is keyed by (sessionId, turn, step) and reset when the step
+ * changes, so a long conversation does not inherit a stale budget — but the
+ * SAME step keeps its counter across retries, which is exactly the intent:
+ * N attempts on this route, then switch.
+ */
+const routeRetries = new Map(); // `${sessionId}\u0000${turn}\u0000${step}` → count
+
+/** Key for the per-step retry counter. */
+function retryKeyOf(sessionId, turn, step) {
+  return `${sessionId}\u0000${turn}\u0000${step}`;
+}
+
+/**
+ * How many same-route retries the given step has already consumed, and
+ * whether one more is allowed.
+ *
+ * @returns {{ used: number, remaining: number, allowed: boolean }}
+ */
+function retryBudget(sessionId, turn, step) {
+  const budget = config.maxRetriesPerRoute;
+  const key = retryKeyOf(sessionId, turn, step);
+  const used = routeRetries.get(key) ?? 0;
+  return { used, remaining: Math.max(0, budget - used), allowed: used < budget };
+}
+
+/** Record one consumed same-route retry for a step. */
+function recordRouteRetry(sessionId, turn, step) {
+  const key = retryKeyOf(sessionId, turn, step);
+  const used = (routeRetries.get(key) ?? 0) + 1;
+  routeRetries.set(key, used);
+  return used;
+}
+
+/**
+ * Drop retry counters for steps that are no longer current. Called when a
+ * step finishes (rotation or stream success) so the map stays bounded.
+ */
+function pruneRouteRetries(sessionId, keepTurn, keepStep) {
+  const prefix = `${sessionId}\u0000`;
+  for (const key of routeRetries.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const rest = key.slice(prefix.length);
+    const [turn, step] = rest.split('\u0000');
+    if (Number(turn) < keepTurn || (Number(turn) === keepTurn && Number(step) < keepStep)) {
+      routeRetries.delete(key);
+    }
+  }
+}
+
 /** "provider<NUL>model" key, matching the skip set used by rotateToNext. */
 function routeKeyOf(provider, model) {
   return `${provider}/\u0000/${model}`;
@@ -762,7 +957,12 @@ function registerRecovery(ctx) {
     // Per-session enablement: agent.id IS the session id (agents.get(sessionId) === agent).
     const sessionId = agent?.id;
     if (!sessionEnabledFor(sessionId) || agent === undefined) return next();
-    if (!isModelSideFailure(failure)) return next();
+    // A new turn may resume a chain that stopped in the previous one: the
+    // stop was a short-term condition (all models unavailable in this
+    // window), not a permanent verdict.
+    clearStop(sessionId, payload.turn);
+    const verdict = classifyFailure(failure);
+    if (verdict === FAILURE_IGNORE) return next();
 
     // WorkBuddy account pool FIRST. When the failing route is a workbuddy
     // provider whose pool is enabled and still holds another member, the
@@ -797,23 +997,51 @@ function registerRecovery(ctx) {
       );
     }
 
+    // ── Same-route retry ────────────────────────────────────────────────────
+    // The contract is "有异常重试，重试超过次数下一个": every anomaly gets a
+    // bounded number of attempts on the CURRENT route first. A same-route
+    // retry keeps the step's frozen selection untouched, so it cannot violate
+    // the kernel's per-step selection invariant.
+    if (verdict === FAILURE_RETRY) {
+      const budget = retryBudget(sessionId, payload.turn, payload.step);
+      if (budget.allowed) {
+        const used = recordRouteRetry(sessionId, payload.turn, payload.step);
+        ctx.logger?.warn?.(
+          `[model-rotation] transient failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — retrying the same route (attempt ${used}/${config.maxRetriesPerRoute}, step ${payload.turn}/${payload.step})`,
+        );
+        return { kind: 'retry' };
+      }
+      ctx.logger?.warn?.(
+        `[model-rotation] same-route retry budget spent (${budget.used}/${config.maxRetriesPerRoute}) — switching to the next model (step ${payload.turn}/${payload.step})`,
+      );
+    }
+
     const orderLength = config.order.length;
     if (orderLength === 0) return next();
     if (orderLength === 1) return next(); // nothing to rotate to; avoid a pointless validation call
     const current = durableSelection(ctx, agent);
     const currentIndex = current === undefined ? -1 : findInOrder(current);
     if (!cycleBudgetAvailable(sessionId, orderLength)) {
-      ctx.logger?.warn?.(
-        `[model-rotation] rotation stopped for session ${sessionId}: ${config.maxCycles} full cycles within ${Math.round(config.cycleWindowMs / 60000)} min — all models unavailable short-term`,
-      );
+      const reason = `轮次上限已用尽（${config.maxCycles} 轮 / ${Math.round(config.cycleWindowMs / 60000)} 分钟），异常仍未消失，轮换停止`;
+      recordStop(sessionId, reason, payload.turn);
+      ctx.logger?.warn?.(`[model-rotation] rotation STOPPED for session ${sessionId}: ${reason}`);
       return next();
     }
     const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
     if (rotated === undefined) {
-      ctx.logger?.warn?.('[model-rotation] no valid rotation candidate (all rejected by resolveCallConfig)');
+      const reason = '轮换列表中已无可用候选（其余模型均被切换拒绝或安装失败），轮换停止';
+      recordStop(sessionId, reason, payload.turn);
+      ctx.logger?.warn?.(`[model-rotation] ${reason}`);
       return next();
     }
     recordSwitch(sessionId);
+    // A successful switch means the chain is running again: drop the terminal
+    // record so the UI no longer shows a stale "stopped" banner.
+    clearStop(sessionId, payload.turn);
+    // The new route starts with a FRESH same-route retry budget: the previous
+    // route's exhaustion must not carry over to the model we switch to.
+    routeRetries.delete(retryKeyOf(sessionId, payload.turn, payload.step));
+    pruneRouteRetries(sessionId, payload.turn, payload.step);
     ctx.logger?.warn?.(
       `[model-rotation] model failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — rotated to ${rotated.selection.provider}/${rotated.selection.model} (step ${payload.turn}/${payload.step})`,
     );
@@ -944,14 +1172,32 @@ function registerErrorWatch(ctx) {
         ctx.logger?.warn?.(
           `[model-rotation] model switch blocked by context compaction${refused === undefined ? '' : ` (${refused.provider}/${refused.model})`} — ${cause}; the refused target is skipped from now on`,
         );
-      } else if (!isModelSideFailure(failure)) return;
+      } else {
+        // Everything else on this channel is judged by the same three-way
+        // classifier as the request-error path: ignore / same-route retry /
+        // rotate. This channel is an EMIT (no recovery decision), so a
+        // same-route retry cannot be performed here — the turn is already
+        // lost. We therefore only remember the attempt so the NEXT step
+        // inherits the right budget, and rotate the durable selection now.
+        const verdict = classifyFailure(failure);
+        if (verdict === FAILURE_IGNORE) return;
+        if (verdict === FAILURE_RETRY) {
+          const budget = retryBudget(sessionId, payload.turn, payload.step);
+          if (budget.allowed) {
+            const used = recordRouteRetry(sessionId, payload.turn, payload.step);
+            ctx.logger?.warn?.(
+              `[model-rotation] transient pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — attempt ${used}/${config.maxRetriesPerRoute} spent on this route; the turn is lost, so the next request retries the same route`,
+            );
+          }
+        }
+      }
 
       const current = durableSelection(ctx, agent);
       const currentIndex = current === undefined ? -1 : findInOrder(current);
       if (!cycleBudgetAvailable(sessionId, orderLength)) {
-        ctx.logger?.warn?.(
-          `[model-rotation] pre-stream failure for session ${sessionId} but the cycle budget is exhausted — route unchanged`,
-        );
+        const reason = `轮次上限已用尽（${config.maxCycles} 轮 / ${Math.round(config.cycleWindowMs / 60000)} 分钟），异常仍未消失，轮换停止`;
+        recordStop(sessionId, reason, payload.turn);
+        ctx.logger?.warn?.(`[model-rotation] rotation STOPPED for session ${sessionId}: ${reason}`);
         return;
       }
       const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
@@ -1184,6 +1430,8 @@ function publicConfig(sessionId) {
     cycleCount: cycleCountFor(sessionId),
     // The enablement state that matters to THIS session (override or global).
     enabled: sessionEnabledFor(sessionId),
+    // Why the chain stopped, when it did — the UI shows it as a banner.
+    stopped: stopStateOf(sessionId) ?? null,
   };
 }
 
@@ -1362,6 +1610,17 @@ async function handleRpc(request) {
     if (wrapped.endpoint === 'reset') {
       // Reset THIS session's cycle record (no sessionId → all sessions).
       resetSwitchLog(sessionId);
+      // A manual reset also clears the terminal "stopped" state and the
+      // per-step retry counters: the operator asked for a clean slate.
+      if (sessionId === undefined || sessionId === null || sessionId === '') {
+        stopStates.clear();
+        routeRetries.clear();
+      } else {
+        stopStates.delete(sessionId);
+        for (const key of routeRetries.keys()) {
+          if (key.startsWith(`${sessionId}\u0000`)) routeRetries.delete(key);
+        }
+      }
       return success(body.rpcId, publicConfig(sessionId));
     }
     if (wrapped.endpoint === 'use') {
