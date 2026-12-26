@@ -2,6 +2,10 @@
  * dsh-model-rotation — model rotation fallback after the retry budget is spent.
  *
  * Host half (v0.17.0):
+ *   - a prepended retry governor on `agent/request-error` caps how long one
+ *     dead route may monopolise a step: TIMEOUT gets 1 same-route retry,
+ *     other transient codes 2, then the governor rotates immediately instead
+ *     of letting dsh-retry-policy stall through 20 slow attempts.
  *   - listens on `agent/request-error` (waterfall). dsh-llm-retry /
  *     dsh-retry-policy first own in-place retries for the SAME route while
  *     their budget lasts; our listener reads the downstream decision with
@@ -1142,6 +1146,128 @@ function installCompactionResilience(ctx) {
   llm.__rotationCompactionResilience = true;
 }
 
+/**
+ * Same-route retry governor (v0.17.0).
+ *
+ * dsh-retry-policy configures every provider with 20 same-route retries and a
+ * fixed 10 s backoff. For fast rejections that is merely slow; for a route
+ * that accepts the request and then never produces a token it is disastrous:
+ * nvapi's pi-ai stream idle timeout is 300 s per attempt plus 10 s backoff, so
+ * 20 retries kept one step "正在重试模型请求 (1/20) · 10s" for hours and the
+ * model rotation never got a turn.
+ *
+ * This governor is prepended to agent/request-error, so it sees every
+ * stream-side failure BEFORE the retry policy decides. It delegates to the
+ * inner chain (retry policy → recovery) while the per-route budget lasts, and
+ * once the same route has failed more times than its allowance inside one
+ * turn/step it cuts the retries short and performs the model rotation itself:
+ * the failed step continues immediately on the next model.
+ *
+ * Allowances are retries granted by the policy (not total attempts):
+ *   TIMEOUT / idle timeout            1 retry   (one 5-minute stall at most)
+ *   EMPTY_RESPONSE / BAD_GATEWAY ...  1 retry
+ *   RATE_LIMIT / SERVER / TRANSPORT   2 retries
+ * A WorkBuddy local pool cooldown ([wb-cn-cooldown]) with a long retry-after
+ * is never delegated: the route is paused locally and a retry cannot help.
+ * A fresh route, a fresh turn or a fresh step starts with a fresh budget; a
+ * successful attempt produces no request-error and therefore ends the count.
+ */
+const retryGovernorBySession = new Map(); // sessionId -> { key, count, at }
+const RETRY_GOVERNOR_DEFAULT_RETRIES = 2;
+const SAME_ROUTE_RETRIES_BY_CODE = Object.freeze({
+  TIMEOUT: 1,
+  EMPTY_RESPONSE: 1,
+  BAD_GATEWAY: 1,
+  GATEWAY_TIMEOUT: 1,
+  SERVER: 2,
+  TRANSPORT: 2,
+  NETWORK: 2,
+  PROTOCOL: 2,
+  RATE_LIMIT: 2,
+});
+
+function sameRouteRetryAllowance(failure, verdict) {
+  const code = typeof failure?.code === 'string' ? failure.code.toUpperCase() : '';
+  if (Object.prototype.hasOwnProperty.call(SAME_ROUTE_RETRIES_BY_CODE, code)) return SAME_ROUTE_RETRIES_BY_CODE[code];
+  const message = String(failure?.message ?? '');
+  if (/idle timeout|timed? ?out|超时/i.test(message)) return 1;
+  if (/429|rate.?limit|too many requests|限流|请求.{0,4}频繁/i.test(message)) return 2;
+  return RETRY_GOVERNOR_DEFAULT_RETRIES;
+}
+
+/** Rotate immediately, bypassing the retry policy's remaining same-route budget. */
+async function rotateWithoutRetry(ctx, agent, payload, failure) {
+  const sessionId = agent?.id;
+  const orderLength = config.order.length;
+  if (orderLength < 2) return undefined;
+  const current = durableSelection(ctx, agent);
+  const currentIndex = current === undefined ? -1 : findInOrder(current);
+  if (!cycleBudgetAvailable(sessionId, orderLength)) {
+    const reason = `轮次上限已用尽（${config.maxCycles} 轮 / ${Math.round(config.cycleWindowMs / 60000)} 分钟），异常仍未消失，轮换停止`;
+    recordStop(sessionId, reason, payload.turn);
+    ctx.logger?.warn?.(`[model-rotation] rotation STOPPED for session ${sessionId}: ${reason}`);
+    markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
+    return undefined;
+  }
+  const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
+  if (rotated === undefined) {
+    const reason = '轮换列表中已无可用候选（其余模型均被切换拒绝、处于冷却或被跳过），轮换停止';
+    recordStop(sessionId, reason, payload.turn);
+    ctx.logger?.warn?.(`[model-rotation] ${reason} (session ${sessionId})`);
+    markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
+    return undefined;
+  }
+  recordSwitch(sessionId);
+  clearStop(sessionId, payload.turn);
+  markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
+  ctx.logger?.warn?.(
+    `[model-rotation] same-route retry budget cut short for ${failure?.code ?? 'UNKNOWN'} on ${current?.provider ?? '?'}/${current?.model ?? '?'} (step ${payload.turn}/${payload.step}) — rotated to ${rotated.selection.provider}/${rotated.selection.model}`,
+  );
+  if (applyStepRouteSwap(agent, payload.turn, payload.step, rotated.selection)) return { kind: 'retry' };
+  ctx.logger?.warn?.(
+    `[model-rotation] no step-scoped selection capture for step ${payload.turn}/${payload.step} — route rotated for the next step; surfacing this failure`,
+  );
+  return undefined;
+}
+
+function registerRetryGovernor(ctx) {
+  ctx.on('agent/request-error', async (payload, next) => {
+    const { agent, failure } = payload ?? {};
+    const sessionId = agent?.id;
+    try {
+      if (!sessionEnabledFor(sessionId) || agent === undefined) return next();
+      const verdict = classifyFailure(failure);
+      if (verdict === FAILURE_IGNORE) return next();
+      const route = durableSelection(ctx, agent);
+      const code = typeof failure?.code === 'string' ? failure.code.toUpperCase() : 'UNKNOWN';
+      const message = String(failure?.message ?? '');
+      const retryAfter = failure?.providerRetryAfterMs;
+      // Locally paused pool with a long wait: the adapter itself said a retry
+      // cannot be dispatched before the cooldown lifts.
+      const locallyPausedLong = /\[wb-cn-cooldown\]|本地已暂停发送|未向上游重试/i.test(message)
+        && Number.isFinite(retryAfter) && retryAfter > 60_000;
+      const key = `${payload.turn}:${payload.step}|${route?.provider ?? ''}/${route?.model ?? ''}|${code}`;
+      const previous = retryGovernorBySession.get(sessionId);
+      const count = previous !== undefined && previous.key === key ? previous.count + 1 : 1;
+      retryGovernorBySession.set(sessionId, { key, count, at: Date.now() });
+      // keep the map flat
+      if (retryGovernorBySession.size > 256) {
+        const cutoff = Date.now() - 60 * 60 * 1000;
+        for (const [id, value] of retryGovernorBySession) if (value.at < cutoff) retryGovernorBySession.delete(id);
+      }
+      const allowance = locallyPausedLong ? 0 : sameRouteRetryAllowance(failure, verdict);
+      if (count <= allowance) return next();
+      ctx.logger?.warn?.(
+        `[model-rotation] retry governor: ${code} on ${route?.provider ?? '?'}/${route?.model ?? '?'} failed ${count} time(s) in step ${payload.turn}/${payload.step} (allowance ${allowance} retries) — cutting the same-route retry budget short and rotating now`,
+      );
+      return await rotateWithoutRetry(ctx, agent, payload, failure);
+    } catch (error) {
+      ctx.logger?.warn?.(`[model-rotation] retry governor error: ${String(error?.message ?? error).slice(0, 160)}`);
+      return undefined;
+    }
+  }, { prepend: true });
+}
+
 function registerRecovery(ctx) {
   ctx.on('agent/request-error', async (payload, next) => {
     const { agent, failure } = payload ?? {};
@@ -1985,6 +2111,7 @@ export function apply(ctx) {
   ctxRef = ctx;
   persistConfig(config);
   ctx.logger?.info?.(`[model-rotation] config: ${JSON.stringify({ enabled: config.enabled, order: config.order.length, maxCycles: config.maxCycles })}`);
+  registerRetryGovernor(ctx);
   registerRecovery(ctx);
   registerErrorWatch(ctx);
   registerSelectionHygiene(ctx);

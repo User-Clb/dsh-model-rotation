@@ -21,6 +21,7 @@
   - **摘要路由自适应回退**：切换时若旧「最后回答的模型」处于限流/冷却/额度耗尽/已从目录移除，内核摘要调用会失败并报 `MODEL_SWITCH_COMPACTION_FAILED`。本插件只包装 `purpose === "compaction"` 的 `ctx.llm.stream`：先在**目标模型**上重试同一次摘要，再依次尝试轮换列表中的候选（每次调用有界），首个成功结果原样回放；全部失败才回放原错误，其他用途的 LLM 调用完全不受影响；
   - **不再误封目标**：只有目标自身容量不足（`no context capacity` / `summary is not smaller`）才记为 blocked；摘要路由故障不再污染候选列表；轮换候选耗尽时会写入停止原因而不是静默退出；
   - **双通道去重**：同一失败先经 `agent/request-error` 瀑布处理，再由 `agent/error` 上报时只轮换一次（防止一次 429 连写两个 `model/selection`）；本地池冷却 `[wb-cn-cooldown]` 不再空转一次「换账号重试」。
+- **同路由重试限流（v0.17.1）**：重试策略（dsh-retry-policy 默认 20 次×10s）仍在预算内时先由它重试；本插件在 `agent/request-error` 瀑布最外层前置「重试调速器」，同一 turn/step/路由/错误码的失败超过允许次数后不再等满 20 次：`TIMEOUT`（含流空闲 300s 超时）只给 1 次重试，`SERVER`/`TRANSPORT`/`RATE_LIMIT` 等给 2 次，随后**立即切到下一个模型并继续当前 step**；WorkBuddy 本地池冷却且 `providerRetryAfterMs` 很长时 0 次重试直接轮换。换新路由、新 step 或新 turn 后预算重新计算。
 - **跨平台模型目录**：从 `ctx.llm.listProviders()` + `listModels()` 读取所有已配置平台的全部模型（DeepSeek 官方 / WorkBuddy / NVIDIA NIM / AMD / OpenRouter / 智谱 / 讯飞 / 硅基流动……），一个列表自由混排。
 - **循环兜底机制**：一轮 = 列表里每个模型都试过一次；默认 **30 分钟窗口内完成 3 轮完整循环**即停止继续轮换（= 短期内所有模型都不可用），失败按原样上报。「重置循环记录」一键清零恢复预算。
 - **输入框内组件**：面板直接挂在 composer 活动区——总开关、循环上限/窗口设置、模型列表、添加/移除、拖动排序、重置按钮，全部就地完成。
@@ -132,6 +133,7 @@ MIT
   - for `purpose === "compaction"` only, `ctx.llm.stream` is wrapped: a failed summary on the dead "last answered" route is retried on the destination model and then on bounded rotation-list fallbacks; the first healthy summary is replayed, otherwise the original failure is preserved;
   - only destination-side compaction refusals block a route; summariser-route failures no longer poison candidates; an exhausted candidate list records a visible stop reason;
   - one failure rotates once across the waterfall and emit channels (dedupe), and a local pool cooldown skips the pointless account-pool retry.
+- **Same-route retry governor (v0.17.1)**: a prepended `agent/request-error` governor caps how long one dead route may hold a step. TIMEOUT (including the 300 s stream idle timeout) gets 1 delegated retry, SERVER/TRANSPORT/RATE_LIMIT 2, then the plugin rotates immediately and continues the step; a WorkBuddy local pool cooldown with a long retry-after rotates with zero retries. Fresh route/step/turn resets the budget.
 - **Cross-platform catalog**: reads every configured provider through `ctx.llm.listProviders()` / `listModels()`; freely mix DeepSeek, WorkBuddy, NVIDIA NIM, AMD, OpenRouter, Zhipu, iFlytek and more in one ordered list.
 - **Cycle budget**: one round = every model tried once. After `maxCycles` (default 3) complete rounds within `cycleWindowMs` (default 30 min), rotation stops and the failure surfaces normally. A reset button clears the record.
 - **In-composer panel**: enable switch, cycle settings, drag-sortable list with add/remove, and the reset button — all inside the composer's activity area.
