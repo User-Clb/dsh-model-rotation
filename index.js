@@ -1,36 +1,48 @@
 /**
- * dsh-model-rotation — model rotation fallback after retry budget exhaustion.
+ * dsh-model-rotation — model rotation fallback after the retry budget is spent.
  *
- * Host half:
- *   - listens on `agent/request-error` (AFTER dsh-llm-retry, because local
- *     bundle patch layers apply after the base bundle layer): while the retry
- *     policy still has budget, dsh-llm-retry settles the waterfall itself and
- *     this listener never runs — so retries within budget do NOT rotate.
- *     When the budget is exhausted, the policy is ineligible for the failure
- *     code, or there is no policy, dsh-llm-retry calls `next()` and we get the
- *     failure. We then classify it (model-side problems: QUOTA, ACCOUNT_QUOTA,
- *     RATE_LIMIT, SERVER, TIMEOUT, TRANSPORT, EMPTY_RESPONSE, AUTH,
- *     MISSING_CREDENTIAL, INVALID_CREDENTIAL, 429/soft_rate/额度用尽 wording,
- *     and UNKNOWN protocol noise) and — when rotation is enabled — switch the
- *     agent to the next model in the configured order and return
- *     `{ kind: 'retry' }` so the loop re-runs the step on the new model.
- *   - the switch writes the exact same durable `model/selection` event the
- *     official `session.selectModel` RPC writes, so the Web GUI's composer
- *     model seat and the /model popup reflect the rotated model immediately.
- *   - an `agent/request` waterfall listener covers the case where a retry
- *     rebuilds its request from a stale assembled route: it overrides
- *     provider/model with the agent's latest durable modelSelection projection
- *     before dispatch.
+ * Host half (v0.17.0):
+ *   - listens on `agent/request-error` (waterfall). dsh-llm-retry /
+ *     dsh-retry-policy first own in-place retries for the SAME route while
+ *     their budget lasts; our listener reads the downstream decision with
+ *     next() and passes { kind: 'retry' } straight through. Only when the
+ *     retry mechanism declines (`undefined`) or the failure is outside its
+ *     retryable set do we escalate. Model-side failures rotate through the
+ *     configured order and return { kind: 'retry' } after mutating the
+ *     step-frozen selection in place, so the loop re-runs the step on the new
+ *     model; an exhausted cycle budget records a visible stop instead.
+ *   - listens on `agent/error` (emit) for failures that bypass the waterfall:
+ *     adapter preflight rejections (account quota, sign-in, bad request) and
+ *     pre-step compaction refusals. The lost turn cannot be retried from an
+ *     emit, so the durable selection is rotated for the next request. A short
+ *     per-session dedupe prevents the same failure from being rotated twice
+ *     (once by the waterfall channel, once by the emit channel).
+ *   - compaction switch refusals ("Cannot switch to X/Y: context compaction
+ *     failed: ..."): destinations whose own window cannot hold the history
+ *     are remembered as blocked for the session (30 min TTL) so rotation
+ *     steps over them; failures of the summariser route do not block the
+ *     destination.
+ *   - compatibility layers on ctx.llm (no other plugin / kernel edits):
+ *       * resolveModelInfo fallback contextWindow for adapters that declare
+ *         no context metadata (e.g. orcaterm-model-proxy): makes switching TO
+ *         such a model priceable and switchable again;
+ *       * ctx.llm.stream wrapper for purpose === "compaction": when the
+ *         summariser route (normally the route that last answered) fails with
+ *         rate limit / quota / cooldown / missing model, the summary call is
+ *         retried on the current selection (the switch destination) and then
+ *         on the rotation list. Bidirectional switches keep working after the
+ *         previous model goes on cooldown.
+ *   - reasoning-effort hygiene in `agent/pre-step`: an unsupported stored
+ *     effort is corrected in place before the step freezes it.
  *   - exposes get/set/reset/pickNative over a plugin RPC route for the
- *     composer control; `set` accepts the ordered rotation list, the enable
- *     switch, per-window round limit and the model catalog snapshot used for
- *     display. The native file picker is inherited from local-web-control.
+ *     composer control; the composer seat reflects rotated models because
+ *     every switch goes through agent.model.select() (durable
+ *     `model/selection`, the same event the /model picker writes).
  *
- * Rotation guard: each switch appends to a ring of timestamps. If a full
- * `list.length`-sized cycle completed `cycleWindowMs` ago or earlier (default
- * 30 min), every model has failed within that window and rotation stops for
- * this turn — the failure then surfaces normally. A reset button clears the
- * record.
+ * Rotation guard: each switch appends to a ring of timestamps per session.
+ * Once `maxCycles` complete cycles (maxCycles × list length switches) have
+ * happened inside `cycleWindowMs` (default 30 min) and failures persist, the
+ * chain stops and records the reason; a new turn clears that terminal record.
  */
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -896,6 +908,240 @@ function workbuddyPoolHasHeadroom(ctx, provider) {
   return prefs.members.length > 1;
 }
 
+/**
+ * Cross-channel de-duplication (v0.17.0).
+ *
+ * A stream-side failure is first offered to the `agent/request-error`
+ * waterfall (registerRecovery). When that recovery cannot retry in place it
+ * surfaces the SAME failure again through the `agent/error` emit
+ * (registerErrorWatch). Without this guard both channels rotate, which wrote
+ * two durable `model/selection` events (nvapi then amdapi) for one 429 and
+ * burned two rotation steps. Mark what the waterfall channel already handled;
+ * the emit channel skips an identical turn/step/failure seen moments ago.
+ */
+const recentRecoveries = new Map(); // sessionId -> { turn, step, signature, at }
+const RECOVERY_DEDUPE_MS = 5000;
+
+function failureSignature(failure) {
+  if (failure === null || typeof failure !== 'object') return 'none';
+  const code = typeof failure.code === 'string' ? failure.code : '';
+  const message = typeof failure.message === 'string' ? failure.message : '';
+  return `${code}|${message.slice(0, 400)}`;
+}
+
+function markRecoveryHandled(sessionId, turn, step, failure) {
+  if (sessionId === undefined) return;
+  recentRecoveries.set(sessionId, { turn, step, signature: failureSignature(failure), at: Date.now() });
+  // keep the map flat: one entry per live session is all the guard needs
+  if (recentRecoveries.size > 256) {
+    const cutoff = Date.now() - RECOVERY_DEDUPE_MS * 4;
+    for (const [key, value] of recentRecoveries) if (value.at < cutoff) recentRecoveries.delete(key);
+  }
+}
+
+function isDuplicateRecovery(sessionId, turn, step, failure) {
+  const record = recentRecoveries.get(sessionId);
+  if (record === undefined) return false;
+  if (Date.now() - record.at > RECOVERY_DEDUPE_MS) return false;
+  return record.turn === turn && record.step === step && record.signature === failureSignature(failure);
+}
+
+/**
+ * Models whose adapter does not declare a contextWindow metadata field cannot
+ * be priced by dsh-compaction-basic: every switch TO them dies in pre-step
+ * with "compaction-basic: no context capacity for <provider>/<model>" before
+ * any compaction or request is attempted. The orcaterm-model-proxy adapter is
+ * the live example: its resolveModel() returns defaultMaxTokens only, while
+ * the model itself serves very large histories (the adapter trims at its own
+ * contextTrimChars). This wrapper fills a conservative-by-design fallback
+ * context window for metadata-less routes so the kernel's own compaction
+ * pricing and switching work in BOTH directions:
+ *   - switching TO such a model can be priced and admitted;
+ *   - compaction may choose it as its summariser without failing pricing.
+ * Only a response whose context is undefined is touched; adapters that
+ * declare their own window are returned untouched.
+ */
+const FALLBACK_CONTEXT_WINDOW = 1_000_000;
+
+function installModelInfoFallback(ctx) {
+  const llm = ctx?.llm;
+  if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return;
+  if (llm.__rotationModelInfoFallback === true) return;
+  const original = llm.resolveModelInfo.bind(llm);
+  const wrapped = async function rotationResolveModelInfo(provider, model, signal) {
+    const info = await original(provider, model, signal);
+    if (info !== null && typeof info === 'object' && info.context === undefined) {
+      try {
+        ctx.logger?.warn?.(
+          `[model-rotation] ${provider}/${model} declares no contextWindow — assuming ${FALLBACK_CONTEXT_WINDOW} tokens so model switches and compaction can be priced`,
+        );
+      } catch { /* logging is best-effort */ }
+      return { ...info, context: { contextWindow: FALLBACK_CONTEXT_WINDOW } };
+    }
+    return info;
+  };
+  llm.resolveModelInfo = wrapped;
+  llm.__rotationModelInfoFallback = true;
+}
+
+/**
+ * Compaction-summarisation resilience (v0.17.0).
+ *
+ * compactPressure() on a model switch summarises the shadowed history with
+ * the route that LAST ANSWERED (compaction-basic conversationTarget: answered
+ * route → latest header → agent options), unless summarizationProvider/Model
+ * is configured. If that route is rate-limited, on a local cooldown, removed
+ * from its catalog, or lacks context metadata, the summary call fails and the
+ * switch dies as MODEL_SWITCH_COMPACTION_FAILED — even though the destination
+ * model is perfectly healthy. The user sees "Cannot switch to X: context
+ * compaction failed: 429 ..." and can never switch away from (or to) the dead
+ * route.
+ *
+ * ctx.llm.stream is the single funnel every summarisation call goes through
+ * (summarizeWithLlm → ctx.llm.stream({ purpose: "compaction" })). We wrap it
+ * for THAT purpose only: buffer the summary stream, and when it ends in a
+ * route-side error, retry the same summarisation request on a fallback route:
+ *   1. the agent's current selection (the switch destination) first — it is
+ *      the route the user or the rotation wants to use, so it is the natural
+ *      summariser and its window is the one being priced;
+ *   2. then the rotation list from the destination onward.
+ * The transcript, tools, maxTokens, sessionId and abort signal are carried
+ * over unchanged. The first healthy summary is replayed to the caller; only
+ * when every candidate fails is the original failure replayed, so callers
+ * observe exactly the old behaviour in the worst case. Every other LLM call
+ * (purpose !== "compaction") passes straight through untouched.
+ */
+const SUMMARIZER_MAX_FALLBACKS = 4;
+
+function summarizerFailureText(failure) {
+  if (failure !== null && typeof failure === 'object') {
+    return `${typeof failure.code === 'string' ? failure.code : ''} ${typeof failure.message === 'string' ? failure.message : ''}`.trim();
+  }
+  return String(failure ?? '');
+}
+
+function isSummarizerAttemptFailure(text) {
+  const wording = String(text ?? '');
+  // Content / history-shape failures are NOT the summariser route's fault:
+  // switching the summarisation model would only reproduce them.
+  if (/\bABORTED\b|tool-pairing balance|corrupt surface|summary is not smaller than the shadowed content|no safe compaction range|compaction still above threshold|summarization produced no text|truncated at the token cap/i.test(wording)) return false;
+  return /RATE_LIMIT|QUOTA|ACCOUNT_QUOTA|OUT_OF_CREDIT|SERVER|TIMEOUT|TRANSPORT|NETWORK|BAD_GATEWAY|GATEWAY_TIMEOUT|EMPTY_RESPONSE|PROTOCOL|NO_ADAPTER|MODEL_NOT_FOUND|NOT_FOUND|AUTH|MISSING_CREDENTIAL|INVALID_CREDENTIAL/i.test(wording)
+    || /429|quota|rate.?limit|too many requests|cooldown|冷却|限流|额度|配额|余额|free usage limit|model_busy|no available|temporarily|overloaded|timeout|no configured model|模型服务|模型.{0,8}(不可用|繁忙|限流)|暂停发送|未向上游重试|ECONNRESET|ETIMEDOUT|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|fetch failed|connection (reset|refused|closed)|network request failed/i.test(wording);
+}
+
+/** Ordered summary-route fallbacks for one compaction call. */
+function summarizerFallbackRoutes(ctx, options) {
+  const out = [];
+  const seen = new Set([routeKeyOf(options.provider, options.model)]);
+  let current;
+  try {
+    const agent = typeof ctx?.agents?.get === 'function' && typeof options.sessionId === 'string'
+      ? ctx.agents.get(options.sessionId)
+      : undefined;
+    current = agent?.model?.current?.();
+  } catch {
+    current = undefined;
+  }
+  const push = (row) => {
+    if (row === null || typeof row !== 'object') return;
+    if (typeof row.provider !== 'string' || typeof row.model !== 'string') return;
+    const key = routeKeyOf(row.provider, row.model);
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ provider: row.provider, model: row.model });
+  };
+  if (current !== undefined) push(current);
+  const start = current === undefined ? -1 : findInOrder(current);
+  const len = config.order.length;
+  for (let offset = 1; offset <= len; offset += 1) push(config.order[(start + offset) % len]);
+  return out.slice(0, SUMMARIZER_MAX_FALLBACKS);
+}
+
+async function* compactionStreamWithFallback(ctx, originalStream, options) {
+  const candidates = [];
+  let candidatesBuilt = false;
+  let firstAttempt;
+  let firstThrown = null;
+  let firstFailureText = '';
+  for (let attempt = 0; ; attempt += 1) {
+    let callOptions = options;
+    if (attempt > 0) {
+      if (!candidatesBuilt) {
+        candidates.push(...summarizerFallbackRoutes(ctx, options));
+        candidatesBuilt = true;
+      }
+      const next = candidates.shift();
+      if (next === undefined) break;
+      if (options.signal?.aborted) break;
+      callOptions = { ...options, provider: next.provider, model: next.model };
+      ctx.logger?.warn?.(
+        `[model-rotation] summarisation on ${options.provider}/${options.model} failed (${firstFailureText.slice(0, 140)}); retrying the summary on ${next.provider}/${next.model}`,
+      );
+    }
+    const buffered = [];
+    let routeFailure = null;
+    let thrown = null;
+    try {
+      const iterator = originalStream(callOptions)[Symbol.asyncIterator]();
+      for (;;) {
+        const step = await iterator.next();
+        if (step.done) break;
+        const chunk = step.value;
+        buffered.push(chunk);
+        const reason = chunk?.type === 'finish' ? chunk.reason : undefined;
+        if (reason !== undefined && reason.kind === 'error') {
+          routeFailure = reason.failure ?? { message: '' };
+          break;
+        }
+        if (reason !== undefined && reason.kind === 'aborted') break;
+      }
+    } catch (error) {
+      thrown = error;
+      routeFailure = { message: String(error?.message ?? error), thrown: true };
+    }
+    if (options.signal?.aborted && attempt > 0) {
+      if (thrown !== null) throw thrown;
+      break;
+    }
+    if (routeFailure === null) {
+      for (const chunk of buffered) yield chunk;
+      return;
+    }
+    const text = summarizerFailureText(routeFailure);
+    if (attempt === 0) {
+      firstAttempt = buffered;
+      firstThrown = thrown;
+      firstFailureText = text;
+    }
+    if (!isSummarizerAttemptFailure(text)) break;
+    if (attempt > 0) {
+      ctx.logger?.warn?.(
+        `[model-rotation] fallback summarisation on ${callOptions.provider}/${callOptions.model} also failed: ${text.slice(0, 180)}`,
+      );
+    }
+  }
+  if (firstAttempt !== undefined) {
+    for (const chunk of firstAttempt) yield chunk;
+  } else if (firstThrown !== null) {
+    // the first call threw before producing any chunk: rethrow the original
+    throw firstThrown;
+  }
+}
+
+function installCompactionResilience(ctx) {
+  const llm = ctx?.llm;
+  if (llm === undefined || typeof llm.stream !== 'function') return;
+  if (llm.__rotationCompactionResilience === true) return;
+  const originalStream = llm.stream.bind(llm);
+  llm.stream = function rotationCompactionStream(options) {
+    if (options === null || typeof options !== 'object' || options.purpose !== 'compaction') {
+      return originalStream(options);
+    }
+    return compactionStreamWithFallback(ctx, originalStream, options);
+  };
+  llm.__rotationCompactionResilience = true;
+}
+
 function registerRecovery(ctx) {
   ctx.on('agent/request-error', async (payload, next) => {
     const { agent, failure } = payload ?? {};
@@ -942,7 +1188,14 @@ function registerRecovery(ctx) {
     // left to go (single member / disabled) falls through to model rotation.
     const failingRoute = durableSelection(ctx, agent);
     const failingProvider = failingRoute?.provider ?? '';
-    if (workbuddyPoolHasHeadroom(ctx, failingProvider)) {
+    // A local pool cooldown ("[wb-cn-cooldown] 本地已暂停发送，未向上游重试")
+    // means the adapter itself already knows every member of the pool is
+    // paused: retrying on "another account" would hit the same local gate
+    // again within milliseconds and only delay the model rotation. Only the
+    // plain account-side rejections (model_busy / channel_reject / ...) get
+    // the one pool retry below.
+    const poolLocallyPaused = /\[wb-cn-cooldown\]|本地已暂停发送|未向上游重试/i.test(String(failure?.message ?? ''));
+    if (!poolLocallyPaused && workbuddyPoolHasHeadroom(ctx, failingProvider)) {
       // ONE pool retry per step, ever. The adapter re-ranks accounts before
       // every request, so a single retry is what "try another account" means;
       // retrying again would loop forever on a pool whose every member is
@@ -978,6 +1231,7 @@ function registerRecovery(ctx) {
       const reason = `轮次上限已用尽（${config.maxCycles} 轮 / ${Math.round(config.cycleWindowMs / 60000)} 分钟），异常仍未消失，轮换停止`;
       recordStop(sessionId, reason, payload.turn);
       ctx.logger?.warn?.(`[model-rotation] rotation STOPPED for session ${sessionId}: ${reason}`);
+      markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
       return undefined;
     }
     const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
@@ -985,6 +1239,7 @@ function registerRecovery(ctx) {
       const reason = '轮换列表中已无可用候选（其余模型均被切换拒绝或安装失败），轮换停止';
       recordStop(sessionId, reason, payload.turn);
       ctx.logger?.warn?.(`[model-rotation] ${reason}`);
+      markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
       return undefined;
     }
     recordSwitch(sessionId);
@@ -1005,6 +1260,7 @@ function registerRecovery(ctx) {
     // still keep the durable rotation and let the failure surface: the next
     // step or message starts on the working model instead of burning the
     // cycle budget re-throwing on a dead route.
+    markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
     if (applyStepRouteSwap(agent, payload.turn, payload.step, rotated.selection)) {
       return { kind: 'retry' };
     }
@@ -1093,6 +1349,15 @@ function registerErrorWatch(ctx) {
         code: typeof error?.code === 'string' ? error.code : 'UNKNOWN',
         message: String(error?.message ?? error ?? ''),
       };
+      // One failure is offered to the waterfall channel first; when that
+      // channel could not retry in place it rethrows and the loop emits the
+      // same error here. Never rotate twice for the same failure.
+      if (isDuplicateRecovery(sessionId, payload.turn, payload.step, failure)) {
+        ctx.logger?.warn?.(
+          `[model-rotation] same failure already handled by the request-error channel (step ${payload.turn}/${payload.step}) — emit channel skipped`,
+        );
+        return;
+      }
       // A kernel invariant violation (frozen-route mismatch, missing symbol,
       // no route) is detected and logged here but NEVER rotated: it is a
       // structural bug, and rotating re-throws on the same broken route.
@@ -1111,19 +1376,29 @@ function registerErrorWatch(ctx) {
       // ever sent.
       if (isSwitchBlockedFailure(failure)) {
         const refused = parseSwitchBlockedTarget(failure);
-        if (refused !== undefined) {
+        const message = String(failure?.message ?? '');
+        // Only a refusal that blames the DESTINATION is remembered as blocked.
+        // Summariser-side failures (the route that last answered is on a local
+        // cooldown / out of quota / removed from its catalog) say nothing bad
+        // about the destination: blocking it there used to poison candidate
+        // after candidate until the whole list was "blocked" and rotation
+        // silently stopped. (ctx.llm.stream is wrapped above so those
+        // summariser failures normally never escape; this stays as backstop.)
+        const targetAtFault = /no context capacity|summary is not smaller than the shadowed content|no safe compaction range|compaction still above threshold/i.test(message);
+        if (refused !== undefined && targetAtFault) {
           recordBlockedRoute(sessionId, refused.provider, refused.model);
         }
-        const message = String(failure?.message ?? '');
         const cause = /no context capacity/i.test(message)
           ? 'target adapter declares no contextWindow (configure it, or leave this model out of the list)'
           : /summary is not smaller than the shadowed content/i.test(message)
             ? 'the target route cannot shrink this conversation below its own window (window too small for even one compaction chunk) — omit this model or give it a larger contextWindow'
-            : /has no configured model|not found/i.test(message)
-              ? 'the summariser route no longer exists in its provider catalog (pin summarizationProvider/summarizationModel to a healthy route)'
-              : 'the summariser route is itself failing (rate limit / quota)';
+            : /tool-pairing balance|corrupt surface/i.test(message)
+              ? 'the history range chosen for compaction is malformed (tool-pairing imbalance) — the compressor cannot rewrite it in place; rotating to a route with enough window to skip compaction is the way out'
+              : /holding this lane shut|free usage limit reached|\b429\b|cooldown|quota|rate.?limit/i.test(message)
+                ? 'every summary route (the dead answered route, the destination and the rotation list fallbacks) failed with quota / rate limit'
+                : 'the summariser route is itself failing (rate limit / quota / missing model)';
         ctx.logger?.warn?.(
-          `[model-rotation] model switch blocked by context compaction${refused === undefined ? '' : ` (${refused.provider}/${refused.model})`} — ${cause}; the refused target is skipped from now on`,
+          `[model-rotation] model switch blocked by context compaction${refused === undefined ? '' : ` (${refused.provider}/${refused.model})`} — ${cause}${targetAtFault ? '; the refused target is skipped from now on' : '; rotating onward without blocking the destination'}`,
         );
       } else {
         // Everything else on this channel is judged by the same three-way
@@ -1156,7 +1431,12 @@ function registerErrorWatch(ctx) {
         return;
       }
       const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
-      if (rotated === undefined) return;
+      if (rotated === undefined) {
+        const reason = '轮换列表中已无可用候选（其余模型均被切换拒绝、处于冷却或被跳过），轮换停止';
+        recordStop(sessionId, reason, payload.turn);
+        ctx.logger?.warn?.(`[model-rotation] ${reason} (session ${sessionId})`);
+        return;
+      }
       recordSwitch(sessionId);
       ctx.logger?.warn?.(
         `[model-rotation] pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — turn lost, rotated route to ${rotated.selection.provider}/${rotated.selection.model} for the next request (session ${sessionId})`,
@@ -1708,6 +1988,13 @@ export function apply(ctx) {
   registerRecovery(ctx);
   registerErrorWatch(ctx);
   registerSelectionHygiene(ctx);
+  // Compatibility layers (v0.17.0), both on the injected llm service only:
+  //  - metadata-less adapters (e.g. orcaterm) get a fallback contextWindow so
+  //    switches TO them and compaction pricing work;
+  //  - compaction summary streams fall back to the destination / rotation
+  //    routes when the previous answering route is dead.
+  installModelInfoFallback(ctx);
+  installCompactionResilience(ctx);
 
   ctx.inject(['connection'], (scope) => {
     scope.effect(() => {
