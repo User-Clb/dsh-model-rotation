@@ -8,20 +8,24 @@
 
 **DSH（DeepSeek Harness）模型轮换兜底插件**：模型请求在**重试次数超过最大次数后**，或遇到**模型侧故障**（额度用尽、429、soft_rate、限流、超时、上游不可用等）时，按预设的**跨平台模型顺序**循环轮流切换继续运行，直到成功，或短时间内所有模型都不可用为止。
 
+> **v0.18.0 · 适配 DSH 0.4.0-rc.1 内核**：0.4.0-rc.1 删除了旧的 `agent/request-error` 事件，恢复入口改为 `agent/request-finish` waterfall。本版本把恢复监听迁到新入口，以 `{ prepend: true }` 注册在最外层，但仍然**先 `await next()` 把同一路由的重试交给 `dsh-llm-retry`（重试策略由 `dsh-retry-policy` 配置）**，下游返回 `{ kind: 'retry' }` 就原样放行；只有下游放弃（预算耗尽、不可重试码、或 `providerRetryAfterMs > maxDelayMs` 被内核按设计零重试跳过）才轮换，并原地改写本 step 冻结的 selection 后返回 `{ kind: 'retry' }`，内核在同一 step 内直接换模型续跑。v0.17.1 那个提前截断重试的「同路由重试调速器」已移除。
+
 ### 功能特性
 
-- **精确的重试边界协作**：与官方 `@deepseek-ai/dsh-llm-retry` 无缝配合——重试预算内不打扰（由官方重试器自行结算），**预算耗尽或故障码不可重试时才接管**，切换模型后在同一 turn 内重跑失败的 step。
+- **先重试、后轮换（v0.18.0）**：与官方 `@deepseek-ai/dsh-llm-retry` 的配合在 `agent/request-finish` waterfall 上完成——本插件在**最外层**接收失败，立即 `await next()` 让重试机制（`dsh-llm-retry` + `dsh-retry-policy`，默认 20 次 / 10s）先跑；它回答 `{ kind: 'retry' }`（预算内）就直接透传、不轮换；它回答 `undefined`（预算耗尽、故障码不可重试、或 429 冷却时长超过 `maxDelayMs` 被 normal 模式零重试跳过）才接管：可选的一次 WorkBuddy 账号池重试，然后切到轮换列表下一项，同一 turn/step 立即用新模型续跑。
+- **为什么必须 prepend（最外层）**：`dsh-connect-workbuddy` 也在该事件上用 `prepend` 注册了冷却等待监听器；遇到它自己的 `[wb-cn-cooldown]` 且选择不等（`autoWaitForReset` 关闭，或等待超过其 18e6 ms 上限）时它直接 `return`、**不调用 `next()`**。如果本插件用普通 push 注册在内层，这类失败根本到不了轮换。放在最外层并主动把决定权交给下游，既不会被任何内层否决挡住，也不抢重试插件的活。
 - **全码路故障捕获**：按稳定故障码路由（`QUOTA` / `ACCOUNT_QUOTA` / `RATE_LIMIT` / `SERVER` / `TIMEOUT` / `TRANSPORT` / `AUTH` / `MISSING_CREDENTIAL` / `INVALID_CREDENTIAL` / `EMPTY_RESPONSE` / `NO_ADAPTER` …），并叠加措辞兜底识别：
   - `429`、`soft_rate`、`额度已用尽`、`额度不足`、`余额不足`、`配额`
   - `temporarily set aside`、`soonest returns in`、`upstream`、`no available channel`、`无可用渠道`
   - 连接重置 / 拒绝 / 超时、`socket hang up`、`bad gateway`、空响应等
-  - `CONTEXT_WINDOW_EXCEEDED`（上下文超限，归 compaction 管）与用户取消**不触发**轮换
+  - `CONTEXT_WINDOW_EXCEEDED`（上下文超限，归 compaction 管）与用户取消**不触发**轮换；等待下游重试期间用户取消同样不轮换
 - **切换兼容层（v0.17.0）**：
   - **缺省上下文容量兜底**：某些适配器不声明 `contextWindow`（如 orcaterm-model-proxy），切到它们时内核 compaction 会以 `no context capacity` 直接拒绝。本插件在 `ctx.llm.resolveModelInfo` 外层为「未声明 context」的模型补上保守的 `contextWindow`（1,000,000 token），使 **切到该模型** 与 **从该模型切出** 都能被正确计价；
   - **摘要路由自适应回退**：切换时若旧「最后回答的模型」处于限流/冷却/额度耗尽/已从目录移除，内核摘要调用会失败并报 `MODEL_SWITCH_COMPACTION_FAILED`。本插件只包装 `purpose === "compaction"` 的 `ctx.llm.stream`：先在**目标模型**上重试同一次摘要，再依次尝试轮换列表中的候选（每次调用有界），首个成功结果原样回放；全部失败才回放原错误，其他用途的 LLM 调用完全不受影响；
   - **不再误封目标**：只有目标自身容量不足（`no context capacity` / `summary is not smaller`）才记为 blocked；摘要路由故障不再污染候选列表；轮换候选耗尽时会写入停止原因而不是静默退出；
-  - **双通道去重**：同一失败先经 `agent/request-error` 瀑布处理，再由 `agent/error` 上报时只轮换一次（防止一次 429 连写两个 `model/selection`）；本地池冷却 `[wb-cn-cooldown]` 不再空转一次「换账号重试」。
-- **同路由重试限流（v0.17.1）**：重试策略（dsh-retry-policy 默认 20 次×10s）仍在预算内时先由它重试；本插件在 `agent/request-error` 瀑布最外层前置「重试调速器」，同一 turn/step/路由/错误码的失败超过允许次数后不再等满 20 次：`TIMEOUT`（含流空闲 300s 超时）只给 1 次重试，`SERVER`/`TRANSPORT`/`RATE_LIMIT` 等给 2 次，随后**立即切到下一个模型并继续当前 step**；WorkBuddy 本地池冷却且 `providerRetryAfterMs` 很长时 0 次重试直接轮换。换新路由、新 step 或新 turn 后预算重新计算。
+  - **双通道去重**：同一失败先经 `agent/request-finish` waterfall 处理，再由 `agent/error` 上报时只轮换一次（防止一次 429 连写两个 `model/selection`）；本地池冷却 `[wb-cn-cooldown]` 不空转一次「换账号重试」。
+- **`agent/error` 兜底通道**：适配器预检抛错（账号额度、登录失效、凭证被拒，以及 step 准备阶段在进入请求前的失败）不经过 `agent/request-finish` waterfall，只会以 `agent/error` emit 上报。emit 不携带重试决定、当轮已丢，所以这条通道只负责把持久化路由切到下一个可用模型（下一次请求/下一条消息生效），不消耗轮换预算去重抛。前置 `prepareRequest` 的校验抛错属于内核在 waterfall 之外 `throwError` 的路径，当前不做续跑。
+- **移除 v0.17.1 governor**：重试的次数与节奏只由重试策略决定；本插件不再在预算中途插队截断，只在重试机制放弃后接手。
 - **跨平台模型目录**：从 `ctx.llm.listProviders()` + `listModels()` 读取所有已配置平台的全部模型（DeepSeek 官方 / WorkBuddy / NVIDIA NIM / AMD / OpenRouter / 智谱 / 讯飞 / 硅基流动……），一个列表自由混排。
 - **循环兜底机制**：一轮 = 列表里每个模型都试过一次；默认 **30 分钟窗口内完成 3 轮完整循环**即停止继续轮换（= 短期内所有模型都不可用），失败按原样上报。「重置循环记录」一键清零恢复预算。
 - **输入框内组件**：面板直接挂在 composer 活动区——总开关、循环上限/窗口设置、模型列表、添加/移除、拖动排序、重置按钮，全部就地完成。
@@ -46,7 +50,10 @@ cmd /c mklink /J "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-model-
 #### 方式二：作为 profile 依赖安装
 
 ```powershell
-dsh plugin --profile desktop add "https://github.com/User-Clb/dsh-model-rotation/archive/refs/heads/main.tar.gz"
+# 固定到某个发布 tag（推荐，便于回滚）
+dsh plugin --profile desktop add "github:User-Clb/dsh-model-rotation#v0.18.0"
+# 或跟 main
+dsh plugin --profile desktop add "github:User-Clb/dsh-model-rotation"
 ```
 
 然后在 `~/.dsh/profiles/desktop/cordis.patch.yml` 末尾追加：
@@ -88,7 +95,7 @@ dsh plugin --profile desktop add "https://github.com/User-Clb/dsh-model-rotation
 | `cycleWindowMs` | 循环窗口时长（默认 30 分钟） |
 | `catalog` | 面板展示用的目录快照（自动维护） |
 
-**逐行推理等级**：轮换列表每一行都可单独设置推理等级，面板下拉直接选。选择随该行模型一起持久化，轮换到它时作为请求的推理等级发出——以模型实际支持为准：切换时先解析该模型能力，支持就按设置发，不支持就退化为适配器默认值（完全不支持推理的模型则不带 effort），不会因为无效的 effort id 让请求失败。
+**逐行推理等级**：轮换列表每一行都可单独设置推理等级，面板下拉直接选。选择随该行模型一起持久化，轮换到它时作为请求的推理等级发出——以模型实际支持为准：切换时先解析该模型能力，支持就按设置发，不支持就退化为适配器默认值（完全不支持推理的模型则不带 effort），不会因为无效的推理等级导致请求失败。
 
 ### 工作原理
 
@@ -96,22 +103,31 @@ dsh plugin --profile desktop add "https://github.com/User-Clb/dsh-model-rotation
 模型请求失败
    │
    ▼
-agent/request-error 瀑布
+agent/request-finish waterfall（0.4.0-rc.1 的恢复入口；hooks 最外层先执行）
    │
-   ├─ dsh-llm-retry（上游）：预算内 → 自行结算 {kind:'retry'}，本插件收不到事件
-   │                          （重试次数内不轮换）
-   ▼
-预算耗尽 / 不可重试码 / 无策略 → next() 委托下游
+   ├─ dsh-model-rotation（prepend，最外层）
+   │     1) 过滤：非 error/aborted、用户取消、内核不变量 → 直接 next()
+   │     2) await next() ──► 把决定权先交给下游重试链
+   │          ├─ workbuddy cascade（prepend，较晚注册故在内层）
+   │          │     仅 [wb-cn-cooldown] 且允许等待时处理；否则直接 return（不调 next）
+   │          ├─ dsh-llm-retry（普通 push，最内层）
+   │          │     读取 preparedCall.retryPolicy ← dsh-retry-policy（20 次 / 10s）
+   │          │     预算内：等待后返回 { kind: 'retry' }  ──────────────┐
+   │          │     预算耗尽 / 非 retryableCodes / Retry-After>maxDelayMs │
+   │          │     → next() → 内核默认 undefined                        │
+   │          └──────────────────────────────────────────────────────────┤
+   │     3) 下游返回 { kind: 'retry' } → 原样透传，不轮换 ◄──────────────┘
+   │        （取消发生在等待期间 → 返回 undefined）
+   │     4) 下游 undefined → 故障分类（isInternalInvariant / NOT_MODEL_SIDE_TEXT 已在上游过滤）
+   │          ├─ WorkBuddy 账号池有余额且非本地冷却且本 step 未试过 → { kind: 'retry' }（路由不变，适配器换账号）
+   │          ├─ 循环预算检查（窗口内完整轮数 < maxCycles）→ 否则 recordStop 并上报
+   │          ├─ 定位当前模型下标 → rotateToNext（写入 model/selection 持久化）
+   │          └─ applyStepRouteSwap 原地改写本 step 冻结的 decision.selection
+   │                成功 → { kind: 'retry' } → 内核 continue，同一 step 用新模型重新 prepareRequest
+   │                失败 → 保留持久化轮换，返回 undefined 上报原错误
    │
-   ▼
-dsh-model-rotation（下游，本地 patch 层天然在其后）
-   ├─ 故障分类（码路由 + 措辞兜底）→ 非模型侧故障 → 继续委托（原样上报）
-   ├─ 读取当前生效模型（四层解析链）→ 定位列表下标 → 取下一行
-   ├─ 循环预算检查（窗口内完整轮数 < maxCycles？）
-   └─ 写入官方同款 model/selection 持久化事件 → 返回 {kind:'retry'}
-        │
-        ▼
-   循环重建请求（agent/request 监听器钉住新路由）→ 用新模型重跑该 step
+   └─ 另一条路：preflight / prepareRequest 抛错 → agent/error emit（无重试决定）
+         → registerErrorWatch：只切持久化 model/selection，供下一次请求/消息使用（带去重）
 ```
 
 ### 许可证
@@ -124,16 +140,19 @@ MIT
 
 **Model rotation fallback plugin for DSH (DeepSeek Harness)**: when a model request exhausts its retry budget, or fails with a model-side problem (quota exhausted, 429, soft_rate, rate limiting, timeouts, upstream outages), it rotates through a preset **cross-platform model list** in order, re-running the failed step until one model succeeds — or until every model has been tried within the window.
 
+> **v0.18.0 · DSH 0.4.0-rc.1 kernel**: 0.4.0-rc.1 removed the old `agent/request-error` event; recovery now lives on the `agent/request-finish` waterfall. The listener is registered with `{ prepend: true }` (outermost) so no inner listener can silently veto a failure away — but it still delegates FIRST: one `await next()` lets `dsh-llm-retry` (retryPolicy configured by `dsh-retry-policy`, default 20 attempts / 10 s) run same-route retries. A downstream `{ kind: 'retry' }` is passed straight through; only a downstream `undefined` (budget spent, non-retryable code, or `providerRetryAfterMs > maxDelayMs` skipped by the kernel's normal-mode zero-retry rule) escalates to rotation. A rotation persists the new route via `agent.model.select()`, mutates the step-frozen selection in place and returns `{ kind: 'retry' }`, so the kernel re-prepares and re-runs the SAME step on the new model. The v0.17.1 "same-route retry governor" that cut retries short has been removed.
+
 ### Highlights
 
-- **Exact retry-boundary cooperation**: sits downstream of the official `@deepseek-ai/dsh-llm-retry` on the `agent/request-error` waterfall. In-budget retries are settled upstream and never reach this plugin; only exhausted budgets / ineligible codes take the rotation path.
-- **Full failure coverage**: stable code routing (`QUOTA`, `ACCOUNT_QUOTA`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`, `TRANSPORT`, `AUTH`, …) plus message-wording fallback (`429`, `soft_rate`, quota/balance wording in English and Chinese, connection resets, empty responses…). Context-window overruns and user cancellation do not rotate.
+- **Retry first, rotate only after (v0.18.0)**: cooperation happens on the `agent/request-finish` waterfall. This plugin sits outermost, immediately `await next()`s and lets the retry mechanism (`dsh-llm-retry` + `dsh-retry-policy`, default 20 attempts / 10 s) decide first. A downstream `{ kind: 'retry' }` is passed through untouched; only a downstream `undefined` — budget exhausted, code outside `retryableCodes`, or a long 429 cooldown above `maxDelayMs` that normal mode deliberately does not wait for — escalates: an optional single WorkBuddy account-pool retry, then the next model in the rotation list, continuing the same turn/step immediately.
+- **Why prepend (outermost)**: `dsh-connect-workbuddy` also prepends a listener on this event. For its own `[wb-cn-cooldown]` failures, when it will not wait (`autoWaitForReset` off, or delay above its 18e6 ms cap) it returns without calling `next()`. A listener registered with a plain push inside it would never see those failures. Sitting outermost and delegating through `next()` keeps the retry mechanism first while making sure every failure reaches rotation.
+- **Full failure coverage**: stable code routing (`QUOTA`, `ACCOUNT_QUOTA`, `RATE_LIMIT`, `SERVER`, `TIMEOUT`, `TRANSPORT`, `AUTH`, …) plus message-wording fallback (`429`, `soft_rate`, quota/balance wording in English and Chinese, connection resets, empty responses…). Context-window overruns, user cancellation, and cancellation while waiting for a downstream retry do not rotate.
 - **Switch compatibility layer (v0.17.0)**:
   - missing `contextWindow` metadata (e.g. orcaterm-model-proxy) is filled with a fallback window on `ctx.llm.resolveModelInfo`, so switching to/from such a model can be priced by compaction;
   - for `purpose === "compaction"` only, `ctx.llm.stream` is wrapped: a failed summary on the dead "last answered" route is retried on the destination model and then on bounded rotation-list fallbacks; the first healthy summary is replayed, otherwise the original failure is preserved;
   - only destination-side compaction refusals block a route; summariser-route failures no longer poison candidates; an exhausted candidate list records a visible stop reason;
-  - one failure rotates once across the waterfall and emit channels (dedupe), and a local pool cooldown skips the pointless account-pool retry.
-- **Same-route retry governor (v0.17.1)**: a prepended `agent/request-error` governor caps how long one dead route may hold a step. TIMEOUT (including the 300 s stream idle timeout) gets 1 delegated retry, SERVER/TRANSPORT/RATE_LIMIT 2, then the plugin rotates immediately and continues the step; a WorkBuddy local pool cooldown with a long retry-after rotates with zero retries. Fresh route/step/turn resets the budget.
+  - one failure rotates once across the finish waterfall and emit channels (dedupe), and a local pool cooldown skips the pointless account-pool retry.
+- **`agent/error` emit fallback**: adapter preflight rejections (account quota, sign-in, bad credentials) and failures thrown before a request enters the waterfall only reach the emit channel. An emit carries no retry decision and the turn is already lost, so this channel only persists a durable rotation of `model/selection` for the next request/message; it never spends rotation budget re-throwing.
 - **Cross-platform catalog**: reads every configured provider through `ctx.llm.listProviders()` / `listModels()`; freely mix DeepSeek, WorkBuddy, NVIDIA NIM, AMD, OpenRouter, Zhipu, iFlytek and more in one ordered list.
 - **Cycle budget**: one round = every model tried once. After `maxCycles` (default 3) complete rounds within `cycleWindowMs` (default 30 min), rotation stops and the failure surfaces normally. A reset button clears the record.
 - **In-composer panel**: enable switch, cycle settings, drag-sortable list with add/remove, and the reset button — all inside the composer's activity area.
@@ -143,6 +162,39 @@ MIT
 ### Install / Configure
 
 See the Chinese section above — the layout is identical; config lives in `~/.dsh/model-rotation.json` and the profile patch needs the two insert rows (`dsh-model-rotation` host row + client row).
+
+### How it works
+
+```
+request fails
+   │
+   ▼
+agent/request-finish waterfall (recovery entry in 0.4.0-rc.1; outermost hook first)
+   │
+   ├─ dsh-model-rotation (prepend, outermost)
+   │     1) filter: not error/aborted, cancelled, kernel invariant → plain next()
+   │     2) await next() ──► give the retry chain the first say
+   │          ├─ workbuddy cascade (prepend, registered later → inner)
+   │          │     handles only its own [wb-cn-cooldown] when allowed to wait; otherwise returns WITHOUT next()
+   │          ├─ dsh-llm-retry (plain push, innermost)
+   │          │     reads preparedCall.retryPolicy ← dsh-retry-policy (20 attempts / 10 s)
+   │          │     in budget: waits, returns { kind: 'retry' } ───────────┐
+   │          │     budget spent / code not retryable / Retry-After > maxDelayMs
+   │          │     → next() → kernel default undefined                    │
+   │          └───────────────────────────────────────────────────────────┤
+   │     3) downstream { kind: 'retry' } → passed straight through, no rotation ◄─┘
+   │        (aborted while waiting → returns undefined)
+   │     4) downstream undefined → escalate
+   │          ├─ WorkBuddy pool has headroom, not a local cooldown, not yet tried for this step → { kind: 'retry' } (route unchanged; adapter re-ranks accounts)
+   │          ├─ cycle budget (complete rounds in window < maxCycles) → else recordStop and surface
+   │          ├─ locate current model → rotateToNext (durable model/selection)
+   │          └─ applyStepRouteSwap mutates this step's frozen decision.selection in place
+   │                success → { kind: 'retry' } → kernel continues, same step re-prepared on the new model
+   │                failure → durable rotation kept, original failure surfaced (undefined)
+   │
+   └─ other path: preflight / prepareRequest throws → agent/error emit (no retry decision)
+         → registerErrorWatch: persist model/selection for the next request/message only (deduped)
+```
 
 ### License
 

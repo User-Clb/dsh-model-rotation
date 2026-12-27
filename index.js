@@ -1,26 +1,39 @@
 /**
  * dsh-model-rotation — model rotation fallback after the retry budget is spent.
  *
- * Host half (v0.17.0):
- *   - a prepended retry governor on `agent/request-error` caps how long one
- *     dead route may monopolise a step: TIMEOUT gets 1 same-route retry,
- *     other transient codes 2, then the governor rotates immediately instead
- *     of letting dsh-retry-policy stall through 20 slow attempts.
- *   - listens on `agent/request-error` (waterfall). dsh-llm-retry /
- *     dsh-retry-policy first own in-place retries for the SAME route while
- *     their budget lasts; our listener reads the downstream decision with
- *     next() and passes { kind: 'retry' } straight through. Only when the
- *     retry mechanism declines (`undefined`) or the failure is outside its
- *     retryable set do we escalate. Model-side failures rotate through the
- *     configured order and return { kind: 'retry' } after mutating the
- *     step-frozen selection in place, so the loop re-runs the step on the new
- *     model; an exhausted cycle budget records a visible stop instead.
- *   - listens on `agent/error` (emit) for failures that bypass the waterfall:
- *     adapter preflight rejections (account quota, sign-in, bad request) and
- *     pre-step compaction refusals. The lost turn cannot be retried from an
- *     emit, so the durable selection is rotated for the next request. A short
- *     per-session dedupe prevents the same failure from being rotated twice
- *     (once by the waterfall channel, once by the emit channel).
+ * Host half (v0.18.0, DSH 0.4.0-rc.1):
+ *   - listens on the `agent/request-finish` waterfall (0.4.0-rc.1 removed the
+ *     old `agent/request-error` event that v0.17.x used; a listener on the old
+ *     name is simply never called any more).
+ *   - registered with { prepend: true } so it is the OUTERMOST listener: the
+ *     built-in dsh-llm-retry is a plain push, and workbuddy's cascade listener
+ *     (prepended at plugin load) returns without calling next() on its own
+ *     [wb-cn-cooldown] failures when autoWaitForReset is off. Sitting inside
+ *     either of them would lose the failure silently.
+ *   - being outermost still means the retry mechanism goes FIRST: we
+ *     immediately delegate with one `await next()` and pass a downstream
+ *     `{ kind: 'retry' }` straight through untouched. dsh-llm-retry reads the
+ *     retryPolicy configured by dsh-retry-policy (20 attempts / 10 s) and
+ *     answers { kind: 'retry' } while its budget lasts; it answers undefined
+ *     when the budget is spent, the code is not retryable, or the provider's
+ *     retry-after exceeds maxDelayMs (its normal-mode zero-retry rule).
+ *   - only that downstream `undefined` escalates: one optional WorkBuddy
+ *     account-pool retry (never for a local [wb-cn-cooldown] pause), then model
+ *     rotation through the configured order. A rotation persists the new
+ *     route via agent.model.select(), mutates the step-frozen selection object
+ *     in place (captured from agent/pre-step) and returns { kind: 'retry' }, so
+ *     the kernel re-prepares and re-runs the SAME step on the new model. An
+ *     exhausted cycle budget or no installable candidate records a visible
+ *     stop and surfaces the failure instead.
+ *   - the v0.17.1 "same-route retry governor" was REMOVED: it cut the retry
+ *     budget short before the retry mechanism had finished. Retry policy alone
+ *     decides how long a route is retried; rotation only acts after it declines.
+ *   - listens on `agent/error` (emit) as a fallback for failures that never
+ *     reach the waterfall: adapter preflight rejections (account quota,
+ *     sign-in, bad request) and pre-step compaction refusals. An emit carries
+ *     no recovery decision, so the lost turn cannot be retried there; the
+ *     durable selection is rotated for the next request instead. A short
+ *     per-session dedupe prevents the same failure from being rotated twice.
  *   - compaction switch refusals ("Cannot switch to X/Y: context compaction
  *     failed: ..."): destinations whose own window cannot hold the history
  *     are remembered as blocked for the session (30 min TTL) so rotation
@@ -915,7 +928,7 @@ function workbuddyPoolHasHeadroom(ctx, provider) {
 /**
  * Cross-channel de-duplication (v0.17.0).
  *
- * A stream-side failure is first offered to the `agent/request-error`
+ * A stream-side failure is first offered to the `agent/request-finish`
  * waterfall (registerRecovery). When that recovery cannot retry in place it
  * surfaces the SAME failure again through the `agent/error` emit
  * (registerErrorWatch). Without this guard both channels rotate, which wrote
@@ -1147,133 +1160,57 @@ function installCompactionResilience(ctx) {
 }
 
 /**
- * Same-route retry governor (v0.17.0).
+ * Recovery on the DSH 0.4.0-rc.1 kernel: agent/request-finish waterfall.
  *
- * dsh-retry-policy configures every provider with 20 same-route retries and a
- * fixed 10 s backoff. For fast rejections that is merely slow; for a route
- * that accepts the request and then never produces a token it is disastrous:
- * nvapi's pi-ai stream idle timeout is 300 s per attempt plus 10 s backoff, so
- * 20 retries kept one step "正在重试模型请求 (1/20) · 10s" for hours and the
- * model rotation never got a turn.
+ * v0.17.x listened on agent/request-error. That event no longer exists in
+ * 0.4.0-rc.1 (dsh-agent-loop only emits agent/request-finish); the built-in
+ * dsh-llm-retry now owns in-place retries and decides inside the waterfall
+ * with { kind: 'retry' } or by delegating through next().
  *
- * This governor is prepended to agent/request-error, so it sees every
- * stream-side failure BEFORE the retry policy decides. It delegates to the
- * inner chain (retry policy → recovery) while the per-route budget lasts, and
- * once the same route has failed more times than its allowance inside one
- * turn/step it cuts the retries short and performs the model rotation itself:
- * the failed step continues immediately on the next model.
+ * Ordering: registered with { prepend: true }, so it is the OUTERMOST
+ * listener. This is required, not stylistic: the built-in dsh-llm-retry is a
+ * plain push (inner), and dsh-connect-workbuddy prepends a cascade listener at
+ * plugin load which returns undefined WITHOUT calling next() for its own
+ * [wb-cn-cooldown] RATE_LIMIT failures (autoWaitForReset off, or wait longer
+ * than its 18e6 ms cap). Any listener inside those would never see the failure.
+ * Being outermost costs nothing because we delegate first: our single
+ * await next() runs the rest of the chain down to the kernel's inner default
+ * and yields the final downstream decision.
  *
- * Allowances are retries granted by the policy (not total attempts):
- *   TIMEOUT / idle timeout            1 retry   (one 5-minute stall at most)
- *   EMPTY_RESPONSE / BAD_GATEWAY ...  1 retry
- *   RATE_LIMIT / SERVER / TRANSPORT   2 retries
- * A WorkBuddy local pool cooldown ([wb-cn-cooldown]) with a long retry-after
- * is never delegated: the route is paused locally and a retry cannot help.
- * A fresh route, a fresh turn or a fresh step starts with a fresh budget; a
- * successful attempt produces no request-error and therefore ends the count.
+ * Contract: the retry mechanism still goes FIRST. We await next() exactly once
+ * and pass a downstream { kind: 'retry' } straight through. Only when
+ * downstream has no retry decision do we escalate:
+ *   - optional one WorkBuddy account-pool retry when the adapter reports a
+ *     usable pool member and the cooldown is not a local pool-wide pause;
+ *   - otherwise rotate the durable selection through the configured order,
+ *     mutate the step-frozen selection object in place (applyStepRouteSwap)
+ *     and return { kind: 'retry' }, so the kernel loop re-prepares and
+ *     re-runs the same step on the new model;
+ *   - an exhausted cycle budget or no installable candidate records a
+ *     visible stop and surfaces the original failure (undefined).
+ *
+ * Known vetoes that still matter: a listener prepended AFTER us (i.e. pushed
+ * in front of us later, before this one runs) that returns undefined without
+ * calling next() would still hide the failure. Nothing in the 0.4.0-rc.1
+ * kernel or the installed plugins does that at load order; workbuddy's
+ * cascade listener is already prepended before us, so it executes inside our
+ * next() where its veto only means "no retry from the retry layer" — and we
+ * rotate in its place.
  */
-const retryGovernorBySession = new Map(); // sessionId -> { key, count, at }
-const RETRY_GOVERNOR_DEFAULT_RETRIES = 2;
-const SAME_ROUTE_RETRIES_BY_CODE = Object.freeze({
-  TIMEOUT: 1,
-  EMPTY_RESPONSE: 1,
-  BAD_GATEWAY: 1,
-  GATEWAY_TIMEOUT: 1,
-  SERVER: 2,
-  TRANSPORT: 2,
-  NETWORK: 2,
-  PROTOCOL: 2,
-  RATE_LIMIT: 2,
-});
-
-function sameRouteRetryAllowance(failure, verdict) {
-  const code = typeof failure?.code === 'string' ? failure.code.toUpperCase() : '';
-  if (Object.prototype.hasOwnProperty.call(SAME_ROUTE_RETRIES_BY_CODE, code)) return SAME_ROUTE_RETRIES_BY_CODE[code];
-  const message = String(failure?.message ?? '');
-  if (/idle timeout|timed? ?out|超时/i.test(message)) return 1;
-  if (/429|rate.?limit|too many requests|限流|请求.{0,4}频繁/i.test(message)) return 2;
-  return RETRY_GOVERNOR_DEFAULT_RETRIES;
-}
-
-/** Rotate immediately, bypassing the retry policy's remaining same-route budget. */
-async function rotateWithoutRetry(ctx, agent, payload, failure) {
-  const sessionId = agent?.id;
-  const orderLength = config.order.length;
-  if (orderLength < 2) return undefined;
-  const current = durableSelection(ctx, agent);
-  const currentIndex = current === undefined ? -1 : findInOrder(current);
-  if (!cycleBudgetAvailable(sessionId, orderLength)) {
-    const reason = `轮次上限已用尽（${config.maxCycles} 轮 / ${Math.round(config.cycleWindowMs / 60000)} 分钟），异常仍未消失，轮换停止`;
-    recordStop(sessionId, reason, payload.turn);
-    ctx.logger?.warn?.(`[model-rotation] rotation STOPPED for session ${sessionId}: ${reason}`);
-    markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
-    return undefined;
-  }
-  const rotated = await rotateToNext(ctx, agent, currentIndex, blockedRoutesOf(sessionId));
-  if (rotated === undefined) {
-    const reason = '轮换列表中已无可用候选（其余模型均被切换拒绝、处于冷却或被跳过），轮换停止';
-    recordStop(sessionId, reason, payload.turn);
-    ctx.logger?.warn?.(`[model-rotation] ${reason} (session ${sessionId})`);
-    markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
-    return undefined;
-  }
-  recordSwitch(sessionId);
-  clearStop(sessionId, payload.turn);
-  markRecoveryHandled(sessionId, payload.turn, payload.step, failure);
-  ctx.logger?.warn?.(
-    `[model-rotation] same-route retry budget cut short for ${failure?.code ?? 'UNKNOWN'} on ${current?.provider ?? '?'}/${current?.model ?? '?'} (step ${payload.turn}/${payload.step}) — rotated to ${rotated.selection.provider}/${rotated.selection.model}`,
-  );
-  if (applyStepRouteSwap(agent, payload.turn, payload.step, rotated.selection)) return { kind: 'retry' };
-  ctx.logger?.warn?.(
-    `[model-rotation] no step-scoped selection capture for step ${payload.turn}/${payload.step} — route rotated for the next step; surfacing this failure`,
-  );
-  return undefined;
-}
-
-function registerRetryGovernor(ctx) {
-  ctx.on('agent/request-error', async (payload, next) => {
-    const { agent, failure } = payload ?? {};
-    const sessionId = agent?.id;
-    try {
-      if (!sessionEnabledFor(sessionId) || agent === undefined) return next();
-      const verdict = classifyFailure(failure);
-      if (verdict === FAILURE_IGNORE) return next();
-      const route = durableSelection(ctx, agent);
-      const code = typeof failure?.code === 'string' ? failure.code.toUpperCase() : 'UNKNOWN';
-      const message = String(failure?.message ?? '');
-      const retryAfter = failure?.providerRetryAfterMs;
-      // Locally paused pool with a long wait: the adapter itself said a retry
-      // cannot be dispatched before the cooldown lifts.
-      const locallyPausedLong = /\[wb-cn-cooldown\]|本地已暂停发送|未向上游重试/i.test(message)
-        && Number.isFinite(retryAfter) && retryAfter > 60_000;
-      const key = `${payload.turn}:${payload.step}|${route?.provider ?? ''}/${route?.model ?? ''}|${code}`;
-      const previous = retryGovernorBySession.get(sessionId);
-      const count = previous !== undefined && previous.key === key ? previous.count + 1 : 1;
-      retryGovernorBySession.set(sessionId, { key, count, at: Date.now() });
-      // keep the map flat
-      if (retryGovernorBySession.size > 256) {
-        const cutoff = Date.now() - 60 * 60 * 1000;
-        for (const [id, value] of retryGovernorBySession) if (value.at < cutoff) retryGovernorBySession.delete(id);
-      }
-      const allowance = locallyPausedLong ? 0 : sameRouteRetryAllowance(failure, verdict);
-      if (count <= allowance) return next();
-      ctx.logger?.warn?.(
-        `[model-rotation] retry governor: ${code} on ${route?.provider ?? '?'}/${route?.model ?? '?'} failed ${count} time(s) in step ${payload.turn}/${payload.step} (allowance ${allowance} retries) — cutting the same-route retry budget short and rotating now`,
-      );
-      return await rotateWithoutRetry(ctx, agent, payload, failure);
-    } catch (error) {
-      ctx.logger?.warn?.(`[model-rotation] retry governor error: ${String(error?.message ?? error).slice(0, 160)}`);
-      return undefined;
-    }
-  }, { prepend: true });
-}
-
 function registerRecovery(ctx) {
-  ctx.on('agent/request-error', async (payload, next) => {
-    const { agent, failure } = payload ?? {};
+  ctx.on('agent/request-finish', async (payload, next) => {
+    const { agent, reason, signal } = payload ?? {};
     // Per-session enablement: agent.id IS the session id (agents.get(sessionId) === agent).
     const sessionId = agent?.id;
     if (!sessionEnabledFor(sessionId) || agent === undefined) return next();
+    // Only stream attempts that ended in error/aborted carry a failure here.
+    if (reason === null || typeof reason !== 'object') return next();
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') return next();
+    const failure = reason.failure;
+    if (failure === null || typeof failure !== 'object') return next();
+    const code = typeof failure.code === 'string' ? failure.code.toUpperCase() : '';
+    // Cancellation is not a model outage: leave it to the kernel/abort path.
+    if (signal?.aborted || code === 'ABORTED' || reason.kind === 'aborted') return next();
     // A new turn may resume a chain that stopped in the previous one: the
     // stop was a short-term condition (all models unavailable in this
     // window), not a permanent verdict.
@@ -1281,27 +1218,18 @@ function registerRecovery(ctx) {
     const verdict = classifyFailure(failure);
     if (verdict === FAILURE_IGNORE) return next();
 
-    // ── Hand the in-place retry to the retry mechanism ──────────────────────
-    // The retry step of the ladder belongs to dsh-retry-policy, which
-    // overrides the kernel's llm-retry policy for every provider (N attempts
-    // with backoff on the SAME route). This plugin owns the NEXT step of
-    // that ladder: switch to another model, and stop when the cycles are
-    // spent.
-    //
-    // The coordination is order-independent, because the decision is READ
-    // from the waterfall rather than assumed:
-    //   - { kind: 'retry' } → the retry mechanism still owns the in-place
-    //     attempt; we pass its decision straight through.
-    //   - undefined         → the retry budget is spent (or this failure is
-    //     outside its retryableCodes), so the escalation to the next model
-    //     belongs to us.
-    // The waterfall allows exactly one next() call, so it is consulted once,
-    // here, before any of our own decisions.
+    // ── Hand the in-place retry to the retry mechanism FIRST ────────────────
+    // dsh-llm-retry (with the retryPolicy prepared by dsh-retry-policy) owns
+    // same-route retries. If it (or another upstream listener) already
+    // returned { kind: 'retry' }, pass that decision through untouched.
     const retryDecision = await next();
     if (retryDecision?.kind === 'retry') return retryDecision;
+    // The user may cancel while the retry mechanism is waiting out its
+    // backoff: it then returns undefined. Never rotate a cancelled step.
+    if (signal?.aborted) return undefined;
     if (verdict === FAILURE_RETRY) {
       ctx.logger?.warn?.(
-        `[model-rotation] transient failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — the retry budget is spent, switching to the next model (step ${payload.turn}/${payload.step})`,
+        `[model-rotation] transient failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — the retry mechanism declined; switching to the next model (step ${payload.turn}/${payload.step})`,
       );
     }
 
@@ -1375,7 +1303,7 @@ function registerRecovery(ctx) {
     ctx.logger?.warn?.(
       `[model-rotation] model failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — rotated to ${rotated.selection.provider}/${rotated.selection.model} (step ${payload.turn}/${payload.step})`,
     );
-    // Kernel 0.2.x freezes the step's route in decision.selection, and the
+    // Kernel 0.4.x freezes the step's route in decision.selection, and the
     // agent/request waterfall is FORBIDDEN to change it (that check is what
     // produced "agent/request proposed X after step preparation fixed Y").
     // A returned retry therefore only re-runs on the NEW route if the frozen
@@ -1398,7 +1326,7 @@ function registerRecovery(ctx) {
     // rethrows it. Calling next() a second time would throw
     // "next() called multiple times".
     return undefined;
-  });
+  }, { prepend: true });
 }
 
 /**
@@ -1449,7 +1377,7 @@ function applyStepRouteSwap(agent, turn, step, selection) {
 /**
  * Second recovery channel: errors thrown BEFORE the stream attempt starts
  * (adapter preflight: account quota exhausted, sign-in required, credential
- * rejection) bypass the agent/request-error waterfall entirely — the loop
+ * rejection) bypass the agent/request-finish waterfall entirely — the loop
  * rethrows them out of step() and reports via the `agent/error` EMIT, which
  * carries no recovery decision. "本轮运行失败当前请求的额度已用尽" is exactly
  * this path (QUOTA remapped to ACCOUNT_QUOTA by the account adapter before
@@ -1480,7 +1408,7 @@ function registerErrorWatch(ctx) {
       // same error here. Never rotate twice for the same failure.
       if (isDuplicateRecovery(sessionId, payload.turn, payload.step, failure)) {
         ctx.logger?.warn?.(
-          `[model-rotation] same failure already handled by the request-error channel (step ${payload.turn}/${payload.step}) — emit channel skipped`,
+          `[model-rotation] same failure already handled by the request-finish channel (step ${payload.turn}/${payload.step}) — emit channel skipped`,
         );
         return;
       }
@@ -1528,12 +1456,12 @@ function registerErrorWatch(ctx) {
         );
       } else {
         // Everything else on this channel is judged by the same three-way
-        // classifier as the request-error path: ignore / same-route retry /
+        // classifier as the request-finish path: ignore / same-route retry /
         // rotate.
         //
         // "本轮运行失败" lands HERE: an adapter preflight rejection (bad
         // request, expired credential, quota) throws before the stream
-        // starts, so the agent/request-error waterfall never runs and the
+        // starts, so the agent/request-finish waterfall never runs and the
         // retry policy (dsh-retry-policy) never sees it. This channel is an
         // EMIT and carries no recovery decision, so an in-place retry of the
         // SAME turn is impossible — the turn is already lost. What we CAN do
@@ -2111,7 +2039,6 @@ export function apply(ctx) {
   ctxRef = ctx;
   persistConfig(config);
   ctx.logger?.info?.(`[model-rotation] config: ${JSON.stringify({ enabled: config.enabled, order: config.order.length, maxCycles: config.maxCycles })}`);
-  registerRetryGovernor(ctx);
   registerRecovery(ctx);
   registerErrorWatch(ctx);
   registerSelectionHygiene(ctx);

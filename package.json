@@ -1,8 +1,8 @@
 {
   "name": "dsh-model-rotation",
-  "version": "0.17.1",
+  "version": "0.18.0",
   "private": true,
-  "description": "DSH 模型轮换兜底插件：重试预算耗尽或模型侧故障（额度用尽/429/soft_rate/推理强度不兼容/网络异常等）时，按预设的跨平台模型顺序循环切换继续运行；v0.17 内置上下文容量兜底与摘要路由自适应回退，模型可双向切换。输入框内组件配置，列表可拖动排序、标识当前模型并支持一键设为起始模型，与模型选择列表联动。",
+  "description": "DSH 模型轮换兜底插件：v0.18.0 适配 DSH 0.4.0-rc.1（agent/request-finish waterfall，prepend 最外层但先 await next() 让 dsh-llm-retry/dsh-retry-policy 同路由重试，下游放弃才轮换并在同一 step 原地改 selection 续跑；移除 v0.17.1 提前截断的 governor）。重试预算耗尽或模型侧故障（额度用尽/429/soft_rate/推理强度不兼容/网络异常等）时，按预设的跨平台模型顺序循环切换继续运行；v0.17 内置上下文容量兜底与摘要路由自适应回退，模型可双向切换。输入框内组件配置，列表可拖动排序、标识当前模型并支持一键设为起始模型，与模型选择列表联动。",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -24,5 +24,8 @@
       "platform": "web"
     }
   },
-  "license": "MIT"
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/switch-blocked.test.mjs && node test/compaction-resilience.test.mjs && node test/request-finish.test.mjs"
+  }
 }
