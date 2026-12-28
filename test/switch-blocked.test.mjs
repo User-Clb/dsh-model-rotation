@@ -184,10 +184,50 @@ expect('verdict: 请求有误 → rotate (payload-shaped, retrying in place is p
 expect('verdict: INVALID_REQUEST code → rotate', api.classifyFailure({ code: 'INVALID_REQUEST', message: 'bad request' }), api.FAILURE_ROTATE);
 expect('verdict: context overflow → rotate', api.classifyFailure({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'prompt is too long' }), api.FAILURE_ROTATE);
 expect('verdict: user cancel → ignore', api.classifyFailure({ code: 'UNKNOWN', message: '用户取消了本轮' }), api.FAILURE_IGNORE);
-expect('verdict: content policy → ignore', api.classifyFailure({ code: 'UNKNOWN', message: '内容审核未通过' }), api.FAILURE_IGNORE);
 expect('verdict: kernel invariant → ignore', api.classifyFailure({ code: 'UNKNOWN', message: 'agent/request proposed X after step preparation fixed Y' }), api.FAILURE_IGNORE);
 expect('verdict: aborted → ignore', api.classifyFailure({ code: 'ABORTED' }), api.FAILURE_IGNORE);
 expect('verdict: null → ignore', api.classifyFailure(null), api.FAILURE_IGNORE);
+
+// ── v0.18.1: every runtime failure rotates once the retry budget is spent ──
+// Regression for the 2026-12-28 18:52 uncaught failure: pi-ai surfaced the
+// upstream refusal body as PI_AI_ERROR with no HTTP status; classifier hit the
+// final `return FAILURE_IGNORE` and the turn died without rotation.
+const refusalBody = '抱歉，我无法提供关于您提问内容的建议。作为 AI 编程助手，我更擅长协助您处理代码编写、代码调试、架构设计或技术实现……技术方案吧。';
+expect('verdict: PI_AI_ERROR upstream refusal body → rotate', api.classifyFailure({ code: 'PI_AI_ERROR', message: refusalBody }), api.FAILURE_ROTATE);
+expect('verdict: PI_AI_ERROR without wording → rotate', api.classifyFailure({ code: 'PI_AI_ERROR', message: 'pi-ai stream for model "x" ended pending' }), api.FAILURE_ROTATE);
+expect('verdict: PI_AI_ERROR with empty message → rotate', api.classifyFailure({ code: 'PI_AI_ERROR', message: '' }), api.FAILURE_ROTATE);
+expect('verdict: PI_AI_ERROR deferred → rotate', api.classifyFailure({ code: 'PI_AI_ERROR', message: 'pi-ai deferred response for model "x" is not supported' }), api.FAILURE_ROTATE);
+expect('verdict: STREAM_CLOSED → rotate', api.classifyFailure({ code: 'STREAM_CLOSED', message: 'stream ended without a finish frame' }), api.FAILURE_ROTATE);
+expect('verdict: MALFORMED_RESPONSE → rotate', api.classifyFailure({ code: 'MALFORMED_RESPONSE', message: 'unexpected chunk' }), api.FAILURE_ROTATE);
+expect('verdict: INVALID_TOOL_ARGUMENTS → rotate', api.classifyFailure({ code: 'INVALID_TOOL_ARGUMENTS', message: 'arguments is not valid JSON' }), api.FAILURE_ROTATE);
+expect('verdict: CONTENT_REFUSED code → rotate', api.classifyFailure({ code: 'CONTENT_REFUSED', message: 'refused' }), api.FAILURE_ROTATE);
+expect('verdict: content moderation wording (old ignore) → rotate', api.classifyFailure({ code: 'UNKNOWN', message: '内容审核未通过' }), api.FAILURE_ROTATE);
+expect('verdict: content policy wording → rotate', api.classifyFailure({ code: 'UNKNOWN', message: 'request blocked by content policy' }), api.FAILURE_ROTATE);
+expect('verdict: QUOTA_EXCEEDED adapter code → rotate', api.classifyFailure({ code: 'QUOTA_EXCEEDED', message: 'quota exceeded' }), api.FAILURE_ROTATE);
+expect('verdict: QUOTA → rotate', api.classifyFailure({ code: 'QUOTA', message: 'quota' }), api.FAILURE_ROTATE);
+expect('verdict: UNKNOWN_MODEL (model missing from catalog) → rotate', api.classifyFailure({ code: 'UNKNOWN_MODEL', message: 'pi-ai provider "p" has no configured model "m"' }), api.FAILURE_ROTATE);
+expect('verdict: MODEL_SWITCH_COMPACTION_FAILED → rotate', api.classifyFailure({ code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'Cannot switch to a/b: context compaction failed' }), api.FAILURE_ROTATE);
+expect('verdict: AUTH → rotate', api.classifyFailure({ code: 'AUTH', message: '401 unauthorized' }), api.FAILURE_ROTATE);
+expect('verdict: ACCOUNT_SIGN_IN_REQUIRED → rotate', api.classifyFailure({ code: 'ACCOUNT_SIGN_IN_REQUIRED', message: 'sign in required' }), api.FAILURE_ROTATE);
+expect('verdict: totally unknown code and wording → rotate (default)', api.classifyFailure({ code: 'SOMETHING_NEW', message: 'weird upstream envelope' }), api.FAILURE_ROTATE);
+expect('verdict: undefined code and wording → rotate (default)', api.classifyFailure({ message: 'mystery failure' }), api.FAILURE_ROTATE);
+expect('verdict: code-only failure object → rotate (default)', api.classifyFailure({ code: 'EMPTY_RESPONSE' }), api.FAILURE_ROTATE);
+expect('verdict: PROTOCOL stays same-route retry (transient envelope)', api.classifyFailure({ code: 'PROTOCOL', message: 'unexpected status line' }), api.FAILURE_RETRY);
+expect('verdict: NETWORK adapter code → retry', api.classifyFailure({ code: 'NETWORK', message: 'network down' }), api.FAILURE_RETRY);
+expect('verdict: BAD_GATEWAY adapter code → retry', api.classifyFailure({ code: 'BAD_GATEWAY', message: '502' }), api.FAILURE_RETRY);
+expect('verdict: GATEWAY_TIMEOUT adapter code → retry', api.classifyFailure({ code: 'GATEWAY_TIMEOUT', message: '504' }), api.FAILURE_RETRY);
+expect('verdict: IMAGE_OFFLOAD_REQUIRED is structural → ignore', api.classifyFailure({ code: 'IMAGE_OFFLOAD_REQUIRED', message: 'image must be offloaded first' }), api.FAILURE_IGNORE);
+expect('verdict: cancellation wording still ignore even with refusal words', api.classifyFailure({ code: 'PI_AI_ERROR', message: '用户取消了本轮' }), api.FAILURE_IGNORE);
+expect('verdict: cancelled request wording → ignore', api.classifyFailure({ code: 'UNKNOWN', message: 'request was aborted by user' }), api.FAILURE_IGNORE);
+expect('verdict: compaction-in-progress wording → ignore', api.classifyFailure({ code: 'UNKNOWN', message: '上下文压缩中' }), api.FAILURE_IGNORE);
+expect('verdict: kernel invariant with upstream words still ignore', api.classifyFailure({ code: 'UNKNOWN', message: 'ReferenceError: x is not defined\n at agent/request' }), api.FAILURE_IGNORE);
+
+// A structural code never reaches the waterfall as a recoverable failure, but
+// if it ever did the classifier must still be deterministic: only the listed
+// structural codes are ignored, everything else is rotated.
+for (const structural of ['ABORTED', 'IMAGE_OFFLOAD_REQUIRED']) {
+  expect(`verdict: structural ${structural} ignored`, api.classifyFailure({ code: structural, message: 'refused' }), api.FAILURE_IGNORE);
+}
 
 // ── 6. the terminal "stopped" state ─────────────────────────────────────────
 expect('stop: none recorded initially', api.stopStateOf('s9'), undefined);

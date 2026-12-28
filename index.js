@@ -1,7 +1,7 @@
 /**
  * dsh-model-rotation — model rotation fallback after the retry budget is spent.
  *
- * Host half (v0.18.0, DSH 0.4.0-rc.1):
+ * Host half (v0.18.1, DSH 0.4.0-rc.1):
  *   - listens on the `agent/request-finish` waterfall (0.4.0-rc.1 removed the
  *     old `agent/request-error` event that v0.17.x used; a listener on the old
  *     name is simply never called any more).
@@ -34,6 +34,19 @@
  *     no recovery decision, so the lost turn cannot be retried there; the
  *     durable selection is rotated for the next request instead. A short
  *     per-session dedupe prevents the same failure from being rotated twice.
+ *   - v0.18.1 failure coverage: EVERY runtime failure that reaches the
+ *     waterfall is rotated once the retry mechanism declines. The classifier
+ *     no longer falls back to "ignore" on unknown codes/wording — its default
+ *     for a failure object is ROTATE; only user cancellation, kernel
+ *     invariants and structural "not a request failure" codes stay ignored.
+ *     PI_AI_ERROR (pi-ai's catch-all for upstream refusal bodies, terminal
+ *     pending/deferred states, ...), STREAM_CLOSED, MALFORMED_RESPONSE,
+ *     INVALID_TOOL_ARGUMENTS, CONTENT_REFUSED and the quota/auth/model-route
+ *     codes are recognised explicitly. Upstream refusal / moderation text is
+ *     no longer treated as "user intent": those failures rotate like any other
+ *     model-side outage. Same-route retries still come first — dsh-retry-policy
+ *     v0.4.0 defaults to the full runtime code list, so dsh-llm-retry answers
+ *     { kind: 'retry' } for 20 attempts before this plugin is asked.
  *   - compaction switch refusals ("Cannot switch to X/Y: context compaction
  *     failed: ..."): destinations whose own window cannot hold the history
  *     are remembered as blocked for the session (30 min TTL) so rotation
@@ -77,26 +90,52 @@ const CONFIG_FILE = path.join(
   'model-rotation.json',
 );
 
-/** Failure codes the loop surfaces for model-request problems. */
+/**
+ * Failure codes the loop surfaces for model-request problems (kernel
+ * LLM_FAILURE_CODES + adapter custom codes). v0.18.1: the pi-ai / stream /
+ * refusal / quota / model-route codes are listed explicitly as well; together
+ * with the default ROTATE verdict in classifyFailure this means an unlisted
+ * code is never silently dropped either.
+ */
 const MODEL_SIDE_CODES = new Set([
   'RATE_LIMIT',
   'SERVER',
   'TIMEOUT',
   'TRANSPORT',
+  'PROTOCOL',
+  'NETWORK',
+  'BAD_GATEWAY',
+  'GATEWAY_TIMEOUT',
   'EMPTY_RESPONSE',
+  'STREAM_CLOSED',
+  'MALFORMED_RESPONSE',
+  'INVALID_TOOL_ARGUMENTS',
+  'PI_AI_ERROR',
+  'CONTENT_REFUSED',
   'QUOTA',
   'ACCOUNT_QUOTA',
+  'QUOTA_EXCEEDED',
   'AUTH',
+  'ACCOUNT_SIGN_IN_REQUIRED',
+  'ACCOUNT_TOKEN_INVALID',
   'MISSING_CREDENTIAL',
   'INVALID_CREDENTIAL',
-  // INVALID_REQUEST removed: a 400 about the REQUEST (bad params, content policy,
-  // oversized body) is not a model outage — rotating through the list cannot fix
-  // the payload. Genuine model-side 400 envelopes (prompt-too-long, effort) are
-  // caught by the wording rules under their real codes instead.
-  'PROTOCOL',
   'UNSUPPORTED_REASONING_EFFORT',
+  'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION',
+  'INVALID_CONFIG',
+  'INVALID_RESPONSE',
   'NO_ADAPTER',
+  'MODEL_UNSUPPORTED',
+  'UNKNOWN_MODEL',
+  'INVALID_MODEL_INFO',
+  'INVALID_MODEL_CONTEXT',
+  'INVALID_MODEL_MAX_TOKENS',
+  'INVALID_MODEL_REASONING',
+  'MODEL_SWITCH_COMPACTION_FAILED',
   'UNKNOWN',
+  // INVALID_REQUEST / CONTEXT_WINDOW_EXCEEDED are handled by explicit branches
+  // in classifyFailure (both rotate).
 ]);
 
 /**
@@ -546,8 +585,9 @@ function isModelSideFailure(failure) {
     if (code !== 'UNKNOWN') return true;
   }
   const text = typeof failure.message === 'string' ? failure.message : '';
-  // A user cancellation or a content-policy rejection is not a model outage,
-  // even when the envelope also mentions an account or a model.
+  // A user cancellation is not a model outage, even when the envelope also
+  // mentions an account or a model. (v0.18.1: upstream refusal / moderation
+  // wording is NOT in this list any more — it is a failure like any other.)
   if (NOT_MODEL_SIDE_TEXT.some((re) => re.test(text))) return false;
   return MODEL_SIDE_TEXT.some((re) => re.test(text));
 }
@@ -556,10 +596,15 @@ function isModelSideFailure(failure) {
  * The outcome class of one failure, in the order the user-facing contract
  * demands: "有异常重试，重试超过次数下一个，超过设置轮次且还是失败异常则停止".
  *
- *  - 'ignore'  : not an anomaly at all (user cancel, content policy, kernel
+ *  - 'ignore'  : not an anomaly at all (user cancel, structural "not a request
+ *                 failure" code like IMAGE_OFFLOAD_REQUIRED, kernel
  *                 invariant). Nothing is retried and no model is switched.
- *  - 'retry'   : transient anomaly — retry the SAME route, bounded.
+ *  - 'retry'   : transient envelope that deserves a bounded SAME-ROUTE retry
+ *                 even when the retry plugin above declined.
  *  - 'rotate'  : the route itself is at fault — switch to the next model.
+ *                 v0.18.1: this is the DEFAULT for any failure that is not
+ *                 explicitly ignored; an unknown code or wording never stops
+ *                 the chain on its own.
  */
 const FAILURE_IGNORE = 'ignore';
 const FAILURE_RETRY = 'retry';
@@ -573,7 +618,9 @@ const FAILURE_ROTATE = 'rotate';
  *  2. a request-shaping 400 ("请求有误") rotates immediately — the payload
  *     will be rejected identically, so retrying in place only wastes time;
  *  3. transient envelopes retry in place first;
- *  4. everything else that is model-side rotates.
+ *  4. everything that is model-side rotates;
+ *  5. anything else is still a failed request whose retry budget is spent →
+ *     rotate (v0.18.1; previously returned 'ignore').
  */
 function classifyFailure(failure) {
   if (failure === null || typeof failure !== 'object') return FAILURE_IGNORE;
@@ -584,8 +631,9 @@ function classifyFailure(failure) {
   if (code === 'IMAGE_OFFLOAD_REQUIRED') return FAILURE_IGNORE;
 
   const text = typeof failure.message === 'string' ? failure.message : '';
-  // A user cancellation or a content-policy rejection is not an anomaly we
-  // may act on, even when the envelope also mentions an account or a model.
+  // Only a real user cancellation is left alone, even when the envelope also
+  // mentions an account or a model. Upstream refusal / moderation text is a
+  // failure to recover from like any other (v0.18.1).
   if (NOT_MODEL_SIDE_TEXT.some((re) => re.test(text))) return FAILURE_IGNORE;
 
   // Request-shaping rejections: the SAME body will fail again. Switching
@@ -598,20 +646,24 @@ function classifyFailure(failure) {
 
   if (code === 'CONTEXT_WINDOW_EXCEEDED') return FAILURE_ROTATE;
   if (isModelSideFailure(failure)) return FAILURE_ROTATE;
-  return FAILURE_IGNORE;
+  // v0.18.1: an unrecognised failure that still carries a failure object is
+  // an anomaly the retry mechanism already declined — rotate instead of
+  // surfacing it as if it were a deliberate stop.
+  return FAILURE_ROTATE;
 }
 
 /**
  * Wording that must NOT rotate even though it mentions an account/model:
- * the prompt is the problem, or the user asked for the stop. These are checked
- * BEFORE the account/model rules so a legitimate cancellation or a content
- * problem never burns the cycle budget.
+ * the user asked for the stop. These are checked BEFORE the account/model
+ * rules so a legitimate cancellation never burns the cycle budget.
+ * v0.18.1 removed the content-policy / moderation pattern: an upstream
+ * refusal or safety-filter message is a failed request, not a user stop —
+ * it rotates to the next model like any other model-side failure.
  */
 const NOT_MODEL_SIDE_TEXT = [
   /用户(取消|中断|中止)/,
   /(取消|停止)了?(本轮|请求|生成)/,
   /you (cancelled|stopped|aborted)|request (was )?(cancelled|aborted)/i,
-  /内容(审核|安全|违规)|content (policy|filter|moderation)/i,
   /上下文(压缩|整理)中/,
 ];
 
@@ -1215,6 +1267,8 @@ function registerRecovery(ctx) {
     // stop was a short-term condition (all models unavailable in this
     // window), not a permanent verdict.
     clearStop(sessionId, payload.turn);
+    // Unknown failures classify as rotate (v0.18.1). Only cancellation
+    // wording, structural non-request codes and kernel invariants are ignored.
     const verdict = classifyFailure(failure);
     if (verdict === FAILURE_IGNORE) return next();
 
@@ -1472,7 +1526,7 @@ function registerErrorWatch(ctx) {
         const verdict = classifyFailure(failure);
         if (verdict === FAILURE_IGNORE) return;
         ctx.logger?.warn?.(
-          `[model-rotation] pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — the retry policy does not cover preflight rejections, so the model is switched directly`,
+          `[model-rotation] pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — a preflight rejection never reaches agent/request-finish, so the retry policy cannot retry it; switching the durable route directly`,
         );
       }
 
