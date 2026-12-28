@@ -1,8 +1,8 @@
 {
   "name": "dsh-model-rotation",
-  "version": "0.18.1",
+  "version": "0.19.0",
   "private": true,
-  "description": "DSH 模型轮换兜底插件：v0.18.1 适配 DSH 0.4.0-rc.1 并将失败捕获补全到全部运行期失败——分类器对任何未被显式忽略的失败默认轮换（ROTATE），显式纳入 PI_AI_ERROR、STREAM_CLOSED、MALFORMED_RESPONSE、INVALID_TOOL_ARGUMENTS、CONTENT_REFUSED、QUOTA_EXCEEDED 等；上游拒答/内容审核文案不再被当作“用户取消”而忽略。与 dsh-retry-policy v0.4.0 配合：同一路由重试 20 次 × 10s（约 200 秒）耗尽后才轮换，轮换后原地改写本 step 冻结的 selection 返回 retry 同 step 续跑。agent/request-finish waterfall 以 prepend 最外层注册并先 await next() 让重试插件先跑；v0.17 内置上下文容量兜底与摘要路由自适应回退，模型可双向切换。输入框内组件配置，列表可拖动排序、标识当前模型并支持一键设为起始模型，与模型选择列表联动。",
+  "description": "DSH 模型轮换兜底插件：v0.19.0 适配 DSH 0.4.0-rc.1 并将失败捕获补全到全部运行期失败——分类器对任何未被显式忽略的失败默认轮换（ROTATE），显式纳入 PI_AI_ERROR、STREAM_CLOSED、MALFORMED_RESPONSE、INVALID_TOOL_ARGUMENTS、CONTENT_REFUSED、QUOTA_EXCEEDED 等；上游拒答/内容审核文案不再被当作“用户取消”而忽略。与 dsh-retry-policy v0.4.0 配合：同一路由重试 20 次 × 10s（约 200 秒）耗尽后才轮换，轮换后原地改写本 step 冻结的 selection 返回 retry 同 step 续跑；准备阶段失败（如 MODEL_SWITCH_COMPACTION_FAILED）轮换路由后重新派发失败的 turn（有界次数上限）。agent/request-finish waterfall 以 prepend 最外层注册并先 await next() 让重试插件先跑；v0.17 内置上下文容量兜底与摘要路由自适应回退，模型可双向切换。输入框内组件配置，列表可拖动排序、标识当前模型并支持一键设为起始模型，与模型选择列表联动。",
   "type": "module",
   "main": "./index.js",
   "exports": {
@@ -26,6 +26,6 @@
   },
   "license": "MIT",
   "scripts": {
-    "test": "node test/switch-blocked.test.mjs && node test/compaction-resilience.test.mjs && node test/request-finish.test.mjs && node test/retry-then-rotate.test.mjs"
+    "test": "node test/switch-blocked.test.mjs && node test/compaction-resilience.test.mjs && node test/request-finish.test.mjs && node test/retry-then-rotate.test.mjs && node test/pre-step-redispatch.test.mjs"
   }
 }

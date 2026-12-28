@@ -6,7 +6,7 @@
 
 ## 中文说明
 
-**DSH（DeepSeek Harness）模型轮换兜底插件**：模型请求失败后**先把同一路由的重试预算跑完（默认 20 次 × 10s）**，预算耗尽（或内核按 `retryAfter` 规则放弃重试）后按预设的**跨平台模型顺序**循环轮流切换继续运行，直到成功，或短时间内所有模型都不可用为止。v0.18.1 起捕获**全部运行期失败**：不再只认固定的模型侧码/文案，任何没有被显式忽略的失败（含 `PI_AI_ERROR` 拒答正文、`STREAM_CLOSED`、`MALFORMED_RESPONSE`、`INVALID_TOOL_ARGUMENTS`、`CONTENT_REFUSED`、额度/鉴权/模型不可用、未知的自定义码与文案）在重试耗尽后都会轮换。
+**DSH（DeepSeek Harness）模型轮换兜底插件**：模型请求失败后**先把同一路由的重试预算跑完（默认 20 次 × 10s）**，预算耗尽（或内核按 `retryAfter` 规则放弃重试）后按预设的**跨平台模型顺序**循环轮流切换继续运行，直到成功，或短时间内所有模型都不可用为止。v0.19.0 起准备阶段失败（如 `MODEL_SWITCH_COMPACTION_FAILED`）也在轮换路由后重新派发失败的 turn（上限 4 次，已执行工具的 turn 用「继续」续跑）；v0.18.1 起捕获**全部运行期失败**：不再只认固定的模型侧码/文案，任何没有被显式忽略的失败（含 `PI_AI_ERROR` 拒答正文、`STREAM_CLOSED`、`MALFORMED_RESPONSE`、`INVALID_TOOL_ARGUMENTS`、`CONTENT_REFUSED`、额度/鉴权/模型不可用、未知的自定义码与文案）在重试耗尽后都会轮换。
 
 > **v0.18.1 · 适配 DSH 0.4.0-rc.1 内核**：0.4.0-rc.1 删除了旧的 `agent/request-error` 事件，恢复入口改为 `agent/request-finish` waterfall。本插件恢复监听以 `{ prepend: true }` 注册在最外层，但**先 `await next()` 把同一路由的重试交给 `dsh-llm-retry`（重试策略由 `dsh-retry-policy` v0.4.0 配置：默认 20 次 / 10s，码表覆盖全部 42 个运行期失败码）**，下游返回 `{ kind: 'retry' }` 就原样放行；只有下游放弃（预算耗尽、码表外、或 `providerRetryAfterMs > maxDelayMs` 被内核按设计零重试跳过）才轮换，并原地改写本 step 冻结的 selection 后返回 `{ kind: 'retry' }`，内核在同一 step 内直接换模型续跑。v0.18.1 把分类器从「白名单才轮换、其余 ignore」改为「**未知运行期失败默认 ROTATE**」，并补齐 `PI_AI_ERROR`、`STREAM_CLOSED`、`MALFORMED_RESPONSE`、`INVALID_TOOL_ARGUMENTS`、`CONTENT_REFUSED`、`QUOTA_EXCEEDED`、`UNKNOWN_MODEL` 等码；上游拒答/内容审核文案不再被当成用户取消而忽略。v0.17.1 的「同路由重试调速器」保持移除。
 
@@ -52,7 +52,7 @@ cmd /c mklink /J "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-model-
 
 ```powershell
 # 固定到某个发布 tag（推荐，便于回滚）
-dsh plugin --profile desktop add "github:User-Clb/dsh-model-rotation#v0.18.1"
+dsh plugin --profile desktop add "github:User-Clb/dsh-model-rotation#v0.19.0"
 # 或跟 main
 dsh plugin --profile desktop add "github:User-Clb/dsh-model-rotation"
 ```
@@ -153,7 +153,7 @@ MIT
   - for `purpose === "compaction"` only, `ctx.llm.stream` is wrapped: a failed summary on the dead "last answered" route is retried on the destination model and then on bounded rotation-list fallbacks; the first healthy summary is replayed, otherwise the original failure is preserved;
   - only destination-side compaction refusals block a route; summariser-route failures no longer poison candidates; an exhausted candidate list records a visible stop reason;
   - one failure rotates once across the finish waterfall and emit channels (dedupe), and a local pool cooldown skips the pointless account-pool retry.
-- **`agent/error` emit fallback**: adapter preflight rejections (account quota, sign-in, bad credentials) and failures thrown before a request enters the waterfall only reach the emit channel. An emit carries no retry decision and the turn is already lost, so this channel only persists a durable rotation of `model/selection` for the next request/message; it never spends rotation budget re-throwing. The same classifier applies (everything not explicitly ignored rotates). Failures raised by `prepareRequest` (`agent/request` waterfall or `prepareCall`, e.g. `UNKNOWN_MODEL`, `MODEL_SWITCH_COMPACTION_FAILED`, `UNSUPPORTED_REASONING_EFFORT`) are thrown by the kernel outside the waterfall and can only switch the route for the NEXT request, not resume the current step in place.
+- **`agent/error` emit fallback (v0.19.0 re-dispatch)**: adapter preflight rejections and failures thrown before a request enters the waterfall (`prepareRequest` / pre-step, e.g. `UNKNOWN_MODEL`, `MODEL_SWITCH_COMPACTION_FAILED`, `UNSUPPORTED_REASONING_EFFORT`) reach this emit channel. It rotates the durable `model/selection`, then re-enqueues one message on `next-turn` and calls `agent.wake()` so the kernel driver loop re-runs the failed turn on the new route — bounded to 4 attempts per session; if the turn already executed tools, a minimal "继续" continuation is enqueued instead of the original prompt so side effects are not repeated. The same classifier applies (everything not explicitly ignored rotates).
 - **Cross-platform catalog**: reads every configured provider through `ctx.llm.listProviders()` / `listModels()`; freely mix DeepSeek, WorkBuddy, NVIDIA NIM, AMD, OpenRouter, Zhipu, iFlytek and more in one ordered list.
 - **Cycle budget**: one round = every model tried once. After `maxCycles` (default 3) complete rounds within `cycleWindowMs` (default 30 min), rotation stops and the failure surfaces normally. A reset button clears the record.
 - **In-composer panel**: enable switch, cycle settings, drag-sortable list with add/remove, and the reset button — all inside the composer's activity area.
@@ -194,7 +194,7 @@ agent/request-finish waterfall (recovery entry in 0.4.0-rc.1; outermost hook fir
    │                failure → durable rotation kept, original failure surfaced (undefined)
    │
    └─ other path: preflight / prepareRequest throws → agent/error emit (no retry decision)
-         → registerErrorWatch: persist model/selection for the next request/message only (deduped)
+         → registerErrorWatch: rotate model/selection + re-dispatch failed turn (max 4, deduped)
 ```
 
 ### License

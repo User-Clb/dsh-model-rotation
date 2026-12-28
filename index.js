@@ -1,7 +1,7 @@
 /**
  * dsh-model-rotation — model rotation fallback after the retry budget is spent.
  *
- * Host half (v0.18.1, DSH 0.4.0-rc.1):
+ * Host half (v0.19.0, DSH 0.4.0-rc.1):
  *   - listens on the `agent/request-finish` waterfall (0.4.0-rc.1 removed the
  *     old `agent/request-error` event that v0.17.x used; a listener on the old
  *     name is simply never called any more).
@@ -32,7 +32,8 @@
  *     reach the waterfall: adapter preflight rejections (account quota,
  *     sign-in, bad request) and pre-step compaction refusals. An emit carries
  *     no recovery decision, so the lost turn cannot be retried there; the
- *     durable selection is rotated for the next request instead. A short
+ *     durable selection is rotated and the failed turn is re-dispatched
+ *     (bounded); v0.18.1 only rotated the durable route for the next request. A short
  *     per-session dedupe prevents the same failure from being rotated twice.
  *   - v0.18.1 failure coverage: EVERY runtime failure that reaches the
  *     waterfall is rotated once the retry mechanism declines. The classifier
@@ -1442,6 +1443,138 @@ function applyStepRouteSwap(agent, turn, step, selection) {
  * manual resend) dispatches on a working model instead of the dead route.
  * The cycle budget and per-session enablement gate this channel identically.
  */
+
+/**
+ * v0.19.0 — bounded turn re-dispatch after a pre-step / pre-stream rotation.
+ *
+ * A Cordis `emit` cannot return a recovery decision like `{ kind: 'retry' }`,
+ * so `registerErrorWatch` used to rotate the DURABLE route and leave the
+ * failed turn lost ("turn lost, rotated route ... for the next request").
+ * The kernel's driver loop (`kick`: `while (await this.turn())`) re-enters
+ * `turn()` automatically whenever `agent.inbox.hasPending` is true, and
+ * `agent.wake()` wakes an idle driver. Re-enqueuing one message on the
+ * rotated route therefore retries the failed request in place, with the same
+ * retry → rotation ladder as `agent/request-finish`.
+ *
+ * Guardrails:
+ *  - capped per session so a deterministic failure cannot loop forever;
+ *  - when the failed turn already executed tool calls, re-dispatch a minimal
+ *    "继续" continuation instead of the original prompt so side-effecting
+ *    tools are never run twice;
+ *  - strip rpcId / mint a fresh message id so queue identity and RPC
+ *    correlation stay clean.
+ */
+const REDISPATCH_MAX = 4;
+const redispatchState = new Map(); // sessionId → { count, at }
+
+function redispatchBudgetAvailable(sessionId) {
+  const state = redispatchState.get(sessionId);
+  if (state === undefined) return true;
+  if (Date.now() - state.at > 15 * 60 * 1000) {
+    redispatchState.delete(sessionId);
+    return true;
+  }
+  return state.count < REDISPATCH_MAX;
+}
+
+function recordRedispatch(sessionId) {
+  const state = redispatchState.get(sessionId);
+  if (state === undefined || Date.now() - state.at > 15 * 60 * 1000) {
+    redispatchState.set(sessionId, { count: 1, at: Date.now() });
+    return 1;
+  }
+  state.count += 1;
+  state.at = Date.now();
+  return state.count;
+}
+
+function resetRedispatch(sessionId) {
+  redispatchState.delete(sessionId);
+}
+
+function freshRecoveryMessageId() {
+  return `model-rotation-retry-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function messageText(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((block) => (typeof block?.text === 'string' ? block.text : '')).join('');
+  }
+  return '';
+}
+
+/**
+ * Build the message to re-enqueue for a failed turn, or undefined when the
+ * turn cannot be safely recovered. Reads only durable session events.
+ */
+function buildRedispatchMessage(agent, turn) {
+  try {
+    const events = agent?.session?.snapshotEvents?.() ?? [];
+    let startIndex = -1;
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i];
+      if (ev.type === 'turn/start' && Number(ev.data?.turn) === Number(turn)) {
+        startIndex = i;
+        break;
+      }
+    }
+    if (startIndex < 0) return undefined;
+    let original;
+    let toolCalls = 0;
+    for (let i = startIndex; i < events.length; i += 1) {
+      const ev = events[i];
+      if (i > startIndex && ev.type === 'turn/start') break;
+      if (ev.type === 'tool/call') toolCalls += 1;
+      if (original === undefined && ev.type === 'user/message'
+        && ev.data?.source?.kind === 'user'
+        && !String(ev.data?.id ?? '').startsWith('rewind-')
+        && messageText(ev.data).trim() !== '') {
+        original = ev.data;
+      }
+    }
+    if (original === undefined) return undefined;
+    const base = {
+      ...original,
+      id: freshRecoveryMessageId(),
+      source: { ...(original.source ?? {}), kind: 'user' },
+    };
+    delete base.source.rpcId;
+    // The turn already ran tools: resuming from a short continuation avoids
+    // duplicating their side effects while keeping prior results in context.
+    if (toolCalls > 0) {
+      return {
+        ...base,
+        content: [{ type: 'text', text: '继续' }],
+        source: { kind: 'user' },
+      };
+    }
+    return base;
+  } catch {
+    return undefined;
+  }
+}
+
+function redispatchTurnAfterRotation(ctx, agent, turn) {
+  try {
+    if (!redispatchBudgetAvailable(agent.id)) return 0;
+    const message = buildRedispatchMessage(agent, turn);
+    if (message === undefined) return 0;
+    if (typeof agent.inbox?.prepend === 'function') agent.inbox.prepend('next-turn', message);
+    else if (typeof agent.inbox?.splice === 'function') agent.inbox.splice('next-turn', 0, 0, [message]);
+    else return 0;
+    const count = recordRedispatch(agent.id);
+    if (typeof agent.wake === 'function') agent.wake();
+    ctx.logger?.warn?.(
+      `[model-rotation] re-dispatched failed turn ${turn} on the rotated route (attempt ${count}/${REDISPATCH_MAX})`,
+    );
+    return count;
+  } catch {
+    return 0;
+  }
+}
+
 function registerErrorWatch(ctx) {
   ctx.on('agent/error', async (payload) => {
     try {
@@ -1546,9 +1679,15 @@ function registerErrorWatch(ctx) {
         return;
       }
       recordSwitch(sessionId);
+      const attempts = redispatchTurnAfterRotation(ctx, agent, payload.turn);
       ctx.logger?.warn?.(
-        `[model-rotation] pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — turn lost, rotated route to ${rotated.selection.provider}/${rotated.selection.model} for the next request (session ${sessionId})`,
+        `[model-rotation] pre-stream failure (${failure?.code ?? 'UNKNOWN'}: ${String(failure?.message ?? '').slice(0, 160)}) — rotated route to ${rotated.selection.provider}/${rotated.selection.model}${attempts > 0 ? ` and re-dispatched turn ${payload.turn} (attempt ${attempts}/${REDISPATCH_MAX})` : '; turn not re-dispatched, next request will use the rotated route'} (session ${sessionId})`,
       );
+      if (attempts === 0 && !redispatchBudgetAvailable(sessionId)) {
+        const reason = `准备阶段连续失败，已轮换 ${REDISPATCH_MAX} 次仍未恢复，轮换停止`;
+        recordStop(sessionId, reason, payload.turn);
+        ctx.logger?.warn?.(`[model-rotation] ${reason} (session ${sessionId})`);
+      }
     } catch {
       /* the watch must never break the error reporting it observes */
     }
